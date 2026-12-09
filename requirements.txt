@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+pydantic-settings
+sqlalchemy
+pymysql[rsa]
+alembic
+httpx
+openai
+redis
+pytest

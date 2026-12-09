@@ -1,0 +1,40 @@
+
+# Ambiente virtual
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Credenciais e configurações privadas
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+
+# Dados locais
+data/
+logs/
+backups/
+*.log
+*.db
+*.sqlite3
+
+# Testes e cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE
+.vscode/
+.idea/
+
+# Sistema operacional
+Thumbs.db
+.DS_Store
