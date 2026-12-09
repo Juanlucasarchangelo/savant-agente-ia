@@ -8,3 +8,7 @@ httpx
 openai
 redis
 pytest
+cryptography
+
+jsonschema
+tzdata
