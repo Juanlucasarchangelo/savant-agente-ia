@@ -9,6 +9,13 @@ from app.savant.models import SavantIntegration  # Register integration model.
 from app.agent.models import AISettings, LabRun
 from app.agent.whatsapp_models import WhatsAppConfig, WhatsAppRun
 
+from app.memory.models import Memory
+from app.knowledge.models import KnowledgeArticle
+
+from app.agent.personality import AgentPersonality
+
+from app.users.access import UserAccess
+
 target_metadata = Base.metadata
 
 

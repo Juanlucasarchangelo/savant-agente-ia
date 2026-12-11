@@ -15,6 +15,7 @@ class WhatsAppConfig(Base):
     encrypted_groq: Mapped[str | None] = mapped_column(Text, nullable=True)
     webhook_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    interaction_mode: Mapped[str] = mapped_column(String(20), nullable=False, default='direct', server_default='direct')
     revision: Mapped[str] = mapped_column(String(36), nullable=False)
 
 

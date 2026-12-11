@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from urllib.parse import quote
 from uuid import UUID, uuid4
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -19,13 +20,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from app.api.admin import local_only, require_admin, find_client
-from app.agent import engine
+from app.agent import engine, personality
+from app.memory import service as memory
+from app.knowledge import service as knowledge
 from app.agent.models import AISettings
 from app.agent.whatsapp_models import WhatsAppConfig, WhatsAppRun
 from app.database.connection import get_db, SessionLocal
 from app.savant import catalog as crypto
 from app.savant.models import SavantIntegration
 from app.clients.models import Client
+from app.users import access
 
 router=APIRouter(include_in_schema=False)
 MAX_BODY=16*1024*1024
@@ -36,7 +40,7 @@ def now(): return datetime.now(timezone.utc).replace(tzinfo=None)
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 
 def public(row):
-    return {'base_url':row.base_url if row else '', 'instance':row.instance if row else '', 'assistant':row.assistant if row else 'Savant', 'groups':row.groups if row else [], 'enabled':bool(row and row.enabled), 'has_key':bool(row and row.encrypted_key), 'has_groq':bool(row and row.encrypted_groq), 'has_webhook':bool(row and row.webhook_hash)}
+    return {'base_url':row.base_url if row else '', 'instance':row.instance if row else '', 'assistant':row.assistant if row else 'Savant', 'groups':row.groups if row else [], 'enabled':bool(row and row.enabled), 'interaction_mode':row.interaction_mode if row else 'direct', 'has_key':bool(row and row.encrypted_key), 'has_groq':bool(row and row.encrypted_groq), 'has_webhook':bool(row and row.webhook_hash)}
 
 class ConfigInput(BaseModel):
     base_url:str=Field(max_length=500)
@@ -47,6 +51,7 @@ class ConfigInput(BaseModel):
     groq_key:str=Field(default='',max_length=4096)
     webhook_token:str=Field(default='',max_length=256)
     enabled:bool=False
+    interaction_mode:Literal['direct','continuous']='direct'
 
 @router.get('/admin/clients/{cid}/whatsapp',dependencies=[Depends(local_only)])
 def get_config(cid:UUID, request:Request, db:Session=Depends(get_db)):
@@ -68,7 +73,7 @@ def set_config(cid:UUID,p:ConfigInput,request:Request,db:Session=Depends(get_db)
         url=crypto.normalize_url(p.base_url)
         # Existing Savant/AI credentials depend on this key. Never replace it silently.
         if old or db.scalar(select(SavantIntegration.client_id).limit(1)) or db.get(AISettings,1):crypto.cipher()
-        values=dict(base_url=url,instance=p.instance,assistant=p.assistant.strip(),groups=sorted(set(p.groups)),enabled=p.enabled,revision=str(uuid4()),encrypted_key=crypto.encrypt_token(p.api_key) if p.api_key else old.encrypted_key,encrypted_groq=crypto.encrypt_token(p.groq_key) if p.groq_key else (old.encrypted_groq if old else None),webhook_hash=digest(p.webhook_token) if p.webhook_token else old.webhook_hash)
+        values=dict(base_url=url,instance=p.instance,assistant=p.assistant.strip(),groups=sorted(set(p.groups)),enabled=p.enabled,interaction_mode=p.interaction_mode,revision=str(uuid4()),encrypted_key=crypto.encrypt_token(p.api_key) if p.api_key else old.encrypted_key,encrypted_groq=crypto.encrypt_token(p.groq_key) if p.groq_key else (old.encrypted_groq if old else None),webhook_hash=digest(p.webhook_token) if p.webhook_token else old.webhook_hash)
     except (crypto.CatalogError,OSError,ValueError):raise HTTPException(422,'Confira a URL e a chave de proteção local.') from None
     if old:
         for k,v in values.items():setattr(old,k,v)
@@ -101,12 +106,12 @@ def parse_event(body,cfg):
     text=m.get('conversation') or ext.get('text') or ''
     if not isinstance(text,str):return None
     text=text.strip()[:4000]
-    if re.match(r'^\[(?:IMBR Savant|Savant AI)\]',text,re.I):return None
+    if re.match(r'^\[(?:IMBR(?: Savant)?|Savant AI)\]',text,re.I):return None
     audio=isinstance(m.get('audioMessage'),dict) and d.get('messageType') in (None,'audioMessage')
     if not text and not audio:return None
     name=d.get('pushName','');name=' '.join(''.join(c if c.isalpha() or c in " .'-" else ' ' for c in name).split())[:80] if isinstance(name,str) else ''
     media=m.get('base64') or (m['audioMessage'].get('base64') if audio else None) or d.get('base64')
-    return dict(group=group,mid=mid,sender=sender,name=name,text=text,audio=audio,key={x:k[x] for x in ('id','remoteJid','fromMe','participant','participantAlt') if x in k},media=media if audio else None)
+    return dict(group=group,mid=mid,sender=sender,name=name,text=text,audio=audio,key={x:k[x] for x in ('id','remoteJid','fromMe','participant','participantAlt') if x in k},media=media if audio else None, event_timestamp=t, audio_seconds=m['audioMessage'].get('seconds') if audio else None)
 
 async def read_body(request):
     raw=bytearray()
@@ -131,63 +136,129 @@ def claim(cid,token,body):
 
 @router.post('/webhooks/whatsapp/{cid}',status_code=202)
 async def webhook(cid:UUID,request:Request,tasks:BackgroundTasks):
-    token=request.headers.get('X-Savant-Webhook-Token','')
+    received=perf_counter()
+    tokens=request.headers.getlist('X-Savant-Webhook-Token')
+    token=tokens[0] if len(tokens)==1 else ''
     if not token or len(token)>256:raise HTTPException(401,'Não autorizado.')
     event=await read_body(request)
     job=await run_in_threadpool(claim,str(cid),token,event)
-    if job:tasks.add_task(process,str(cid),*job)
+    if job:
+        job[2]['_received_monotonic']=received
+        tasks.add_task(process,str(cid),*job)
     return {'status':'received'}
 
 def fold(s):return ''.join(c for c in unicodedata.normalize('NFD',s.casefold()) if unicodedata.category(c)!='Mn')
+WAKE_SEPARATOR = r"[\s,.!?:;…—–-]"
+
 def addressed(message,name,audio=False):
-    text=fold(message); n=fold(name)
-    if re.search(r'(?<!\w)'+re.escape(n)+r'(?!\w)',text):return True
-    return audio and n=='savant' and bool(re.match(r'^(?:(?:oi|ola|bom dia|boa tarde|boa noite)[, ]+)?savan(?:te)?\b',text))
+    text=fold(message).strip(); n=fold(name.strip())
+    if not n:return False
+    names=re.escape(n)
+    if audio and n=='savant':names=r'savan(?:t|te)?'
+    # Bare article-like vocatives require a pause marker after the name.
+    prefix = r'(?:(?:oi|ola|ei|bom dia|boa tarde|boa noite)'+WAKE_SEPARATOR+r'+)?'
+    return bool(re.match(r'^'+prefix+names+r'(?=$|'+WAKE_SEPARATOR+r')',text) or
+                re.match(r'^o'+WAKE_SEPARATOR+r'+'+names+r'(?=$|\s*[,.!?:;…—–-])',text))
+
+def silence(message,name,audio=False):
+    if not addressed(message,name,audio):return False
+    text=fold(message).strip()
+    n=re.escape(fold(name.strip()))
+    if audio and fold(name.strip())=='savant':n=r'savan(?:t|te)?'
+    return bool(re.fullmatch(r'(?:(?:o|oi|ola|ei|bom dia|boa tarde|boa noite)'+WAKE_SEPARATOR+r'+)?'+n+WAKE_SEPARATOR+r'+(?:fique em silencio|encerre a conversa|pare de responder|pare|silencio)[.!? ]*',text))
 
 def evolution(http,cfg,key,path,body):
     r=http.post(cfg.base_url+path+'/'+quote(cfg.instance,safe=''),headers={'apikey':key},json=body)
     r.raise_for_status();return r
 
-def audio_text(http,cfg,key,groq,evt):
+def audio_text(http,cfg,key,groq,evt,metrics=None):
+    metrics={} if metrics is None else metrics
     if not groq:raise ValueError('Groq não configurada')
     def decode(raw):
         if not isinstance(raw,str) or len(raw)>MAX_AUDIO*4//3+8:raise ValueError('Áudio inválido')
         data=base64.b64decode(raw,validate=True)
         if not data.startswith(b'OggS') or len(data)>MAX_AUDIO:raise ValueError('Áudio inválido')
         return data
-    try:data=decode(evt['media'])
-    except (ValueError,TypeError):data=decode(evolution(http,cfg,key,'/chat/getBase64FromMediaMessage',{'message':{'key':evt['key']},'convertToMp4':False}).json().get('base64'))
-    r=http.post('https://api.groq.com/openai/v1/audio/transcriptions',headers={'Authorization':'Bearer '+groq},files={'file':('audio.ogg',data,'audio/ogg')},data={'model':'whisper-large-v3-turbo','language':'pt','response_format':'json','temperature':'0','prompt':'Português brasileiro. Automação residencial. Nome próprio: '+cfg.assistant+'.'})
+    a=perf_counter()
+    try:
+        try:data=decode(evt['media'])
+        except (ValueError,TypeError):data=decode(evolution(http,cfg,key,'/chat/getBase64FromMediaMessage',{'message':{'key':evt['key']},'convertToMp4':False}).json().get('base64'))
+    finally:metrics['audio_download_ms']=round((perf_counter()-a)*1000)
+    a=perf_counter()
+    try:r=http.post('https://api.groq.com/openai/v1/audio/transcriptions',headers={'Authorization':'Bearer '+groq},files={'file':('audio.ogg',data,'audio/ogg')},data={'model':'whisper-large-v3-turbo','language':'pt','response_format':'json','temperature':'0','prompt':'Português brasileiro. Automação residencial. Nome próprio: '+cfg.assistant+'.'})
+    finally:metrics['transcription_ms']=round((perf_counter()-a)*1000)
     r.raise_for_status();text=r.json().get('text')
+    metrics['transcription_ok']=True
     if not isinstance(text,str) or not text.strip():raise ValueError('Transcrição vazia')
     return text.strip()[:4000]
 
 
 def process(cid,rid,revision,evt):
-    start=perf_counter(); status='blocked'; answer=''; metrics={}; labels=[]; message=evt['text']; delivery='not_sent'; dispatch_started=False
+    start=perf_counter(); status='blocked'; answer=''; metrics={}; labels=[]; message=evt['text']; delivery='not_sent'; dispatch_started=False; model=None
+    received=evt.get('_received_monotonic')
+    if received is not None:metrics['queue_ms']=round(max(0,start-received)*1000)
+    stamp=evt.get('event_timestamp')
+    if isinstance(stamp,(int,float)):
+        age=datetime.now(timezone.utc).timestamp()-stamp
+        if age>=0:metrics['ingress_ms']=round(age*1000)
+    seconds=evt.get('audio_seconds')
+    if type(seconds) in (int,float) and 0<seconds<=86400:metrics['audio_seconds']=seconds
     with SessionLocal() as db:
         try:
             cfg=db.get(WhatsAppConfig,cid);client=db.get(Client,cid);s=db.get(SavantIntegration,cid);ai=db.get(AISettings,1)
             if not cfg or not cfg.enabled or cfg.revision!=revision or not s or not s.catalog or not ai or not client:raise ValueError('Configuração indisponível')
+            permissions=access.policy(db,cid)
+            member=access.member_for(permissions,evt['sender'])
+            if member is None:
+                answer='Usuário sem acesso à instalação.';status='blocked';return
+            display_name=member['name'] or evt['name']
             key=crypto.decrypt_token(cfg.encrypted_key); groq=crypto.decrypt_token(cfg.encrypted_groq) if cfg.encrypted_groq else ''; token=crypto.decrypt_token(s.encrypted_token); aikey=crypto.decrypt_token(ai.encrypted_key)
             cat,url,srev=s.catalog,s.base_url,s.revision; model,effort,tz=ai.model,ai.effort,client.timezone
-            recent=db.scalars(select(WhatsAppRun).where(WhatsAppRun.client_id==cid,WhatsAppRun.group_jid==evt['group'],WhatsAppRun.sender==evt['sender'],WhatsAppRun.created_at>=now()-timedelta(minutes=15),WhatsAppRun.status.in_(RECENT),WhatsAppRun.message.is_not(None)).order_by(WhatsAppRun.created_at.desc()).limit(4)).all()
+            permitted=access.permitted_catalog(cat,member)
+            recent=db.scalars(select(WhatsAppRun).where(WhatsAppRun.client_id==cid,WhatsAppRun.group_jid==evt['group'],WhatsAppRun.sender==evt['sender'],WhatsAppRun.created_at>=now()-timedelta(minutes=15),WhatsAppRun.status.in_((*RECENT,'silenced')),WhatsAppRun.message.is_not(None)).order_by(WhatsAppRun.created_at.desc()).limit(4)).all()
+            recent=recent[:next((i for i,r in enumerate(recent) if r.status=='silenced'),len(recent))]
             history=[{'pedido':r.message[:1200],'resposta':str((r.result or {}).get('reply',''))[:800],'status':r.status} for r in reversed(recent)]
             # Release DB connection before external I/O. Snapshot loaded values remain in memory.
             db.commit()
             with httpx.Client(timeout=httpx.Timeout(30,connect=5),follow_redirects=False,trust_env=False) as http:
                 if evt['audio']:
-                    a=perf_counter();message=audio_text(http,cfg,key,groq,evt);metrics['audio_ms']=round((perf_counter()-a)*1000)
-                if not history and not addressed(message,cfg.assistant,evt['audio']):status='ignored';return
-                ctx=engine.request_context.set({'timezone':tz,'agora':datetime.now(ZoneInfo(tz)).isoformat(timespec='seconds'),'historico_recente':history,'nome_usuario':evt['name'],'nome_assistente':cfg.assistant})
+                    a=perf_counter()
+                    try:message=audio_text(http,cfg,key,groq,evt,metrics)
+                    except (httpx.HTTPError,ValueError,TypeError):
+                        # No reliable wake word: do not speak into the group or execute.
+                        answer='Não foi possível interpretar o áudio. Nenhum comando enviado.'
+                        status='blocked';return
+                    finally:metrics['audio_ms']=round((perf_counter()-a)*1000)
+                direct=addressed(message,cfg.assistant,evt['audio'])
+                if silence(message,cfg.assistant,evt['audio']):
+                    status='silenced';answer='Conversa encerrada. Chame meu nome para voltar.'
+                    return
+                if not direct and (cfg.interaction_mode!='continuous' or not history):
+                    status='ignored';answer='Nome de ativação não reconhecido e nenhuma sessão contínua autorizada.';return
+                owner='wa:'+evt['sender']
+                preferences=memory.read_context(db,cid,owner)
+                references=knowledge.retrieve(db,message)
+                style=personality.configuration(db,cid)
+                db.commit()
+                local_now=datetime.now(ZoneInfo(tz))
+                plan={}
+                ctx=engine.request_context.set({'_cache_partition':cid,'timezone':tz,'agora':datetime.now(ZoneInfo(tz)).isoformat(timespec='seconds'),'historico_recente':history,'nome_usuario':display_name,'nome_assistente':cfg.assistant,'preferencias':preferences,'conhecimento_tecnico':references,'personalidade':personality.presentation(style),'acesso': 'restrito ao catálogo apresentado; cenas indisponíveis' if member['scope']=='restricted' else 'integral'})
                 try:
-                    a=perf_counter();plan,usage=engine.model_plan(aikey,model,effort,cat,message);metrics.update(usage);metrics['ai_ms']=round((perf_counter()-a)*1000)
+                    a=perf_counter()
+                    try:plan,usage=engine.model_plan(aikey,model,effort,permitted,message);metrics.update(usage)
+                    finally:metrics['ai_ms']=round((perf_counter()-a)*1000)
                     # UUID request id is required by existing Savant contract.
-                    req,labels=engine.compile_plan(cat,plan,message,str(UUID(hex=rid[:32])))
+                    if member['scope']=='restricted' and str(plan.get('kind','')).startswith('scene'):
+                        raise engine.AgentError('Seu acesso não permite executar ou gerenciar cenas.')
+                    req,labels=engine.compile_plan(permitted,plan,message,str(UUID(hex=rid[:32])))
                     if req:
                         fresh=db.get(WhatsAppConfig,cid,populate_existing=True); live=db.get(SavantIntegration,cid,populate_existing=True)
                         if not fresh or not fresh.enabled or fresh.revision!=revision or not live or live.revision!=srev or not live.catalog or live.catalog.get('version')!=cat.get('version'):raise engine.AgentError('A configuração mudou. Nenhum comando enviado.')
-                        db.commit();dispatch_started=True;a=perf_counter();status,answer=engine.dispatch(url,token,req);metrics['savant_ms']=round((perf_counter()-a)*1000)
+                        if access.policy(db,cid,fresh=True)['revision']!=permissions['revision']:
+                            raise engine.AgentError('As permissões mudaram. Nenhum comando enviado.')
+                        db.commit();dispatch_started=True;a=perf_counter()
+                        try:status,answer=engine.dispatch(url,token,req)
+                        finally:metrics['savant_ms']=round((perf_counter()-a)*1000)
                         if status=='scene_saved':
                             try:
                                 new=crypto.fetch_catalog(url,token);db.execute(update(SavantIntegration).where(SavantIntegration.client_id==cid,SavantIntegration.revision==srev).values(catalog=new,synced_at=now()));db.commit()
@@ -195,15 +266,22 @@ def process(cid,rid,revision,evt):
                     else:status='reply';answer=plan['reply'] or 'Como posso ajudar?'
                 except (engine.AgentError,crypto.CatalogError) as exc:answer=str(exc);status='unknown' if dispatch_started else 'blocked'
                 finally:engine.request_context.reset(ctx)
+                answer=personality.format_confirmation(answer,status,style,plan=plan)
                 # No automatic retries for a send or physical command.
                 latest=db.get(WhatsAppConfig,cid,populate_existing=True)
                 if not latest or not latest.enabled or latest.revision!=revision:return
+                if access.policy(db,cid,fresh=True)['revision']!=permissions['revision']:return
                 db.commit()
-                try:evolution(http,cfg,key,'/message/sendText',{'number':evt['group'],'text':'[IMBR Savant] '+cfg.assistant+': '+answer});delivery='sent'
+                memory.save(db,cid,owner,display_name,plan,message,status,rid,local_now.date().isoformat())
+                a=perf_counter()
+                try:evolution(http,cfg,key,'/message/sendText',{'number':evt['group'],'text':'[IMBR] '+cfg.assistant+': '+answer});delivery='sent'
                 except (httpx.HTTPError,ValueError):delivery='unknown'
+                finally:
+                    metrics['send_ms']=round((perf_counter()-a)*1000)
+                    if delivery=='sent':metrics['response_ms']=round((perf_counter()-start)*1000)
         except Exception:
             db.rollback();status='unknown' if dispatch_started else 'blocked';answer='Falha ao processar a mensagem. Confira o resultado antes de repetir.' if dispatch_started else 'Não foi possível preparar a mensagem. Nenhum comando enviado.'
         finally:
             row=db.get(WhatsAppRun,rid)
             if row:
-                row.status=status;row.message=message if status!='ignored' else None;row.result={'reply':answer,'actions':labels,'delivery':delivery,'metrics':{**metrics,'total_ms':round((perf_counter()-start)*1000)}};db.commit()
+                row.status=status;row.message=message if status!='ignored' or (evt['audio'] and metrics.get('transcription_ok')) else None;row.result={'reply':answer,'actions':labels,'delivery':delivery,'model':model,'kind':'audio' if evt['audio'] else 'text','sender_name':locals().get('display_name',evt['name']),'metrics':{**metrics,'total_ms':round((perf_counter()-start)*1000)}};db.commit()

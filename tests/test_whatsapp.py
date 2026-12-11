@@ -46,7 +46,7 @@ def test_webhook_and_dedup(browser,local_key,monkeypatch):
     for _ in range(2):assert client.post(p,json=event(),headers=h).status_code==202
     assert len(commands)==len(sent)==1
     assert sent[0]['number']==GROUP
-    assert client.post(p,json=event('Agora apague',mid='b'),headers=h).status_code==202
+    assert client.post(p,json=event('Savant, agora apague',mid='b'),headers=h).status_code==202
     assert len(commands)==2 and contexts[-1]['historico_recente'][0]['pedido']=='Savant, acenda a luz'
     assert client.post(p,json=event('Agora apague',mid='c',sender='456@s.whatsapp.net'),headers=h).status_code==202
     assert client.post(p,json=event('[IMBR Savant] Savant: mensagem',mid='bot'),headers=h).status_code==202
@@ -75,3 +75,19 @@ def test_audio_download_and_transcription(monkeypatch):
 def test_wrong_instance_or_stale():
     cfg=SimpleNamespace(instance='test-inst',groups=[GROUP]);e=event();e['instance']='wrong';assert wa.parse_event(e,cfg) is None
     e=event();e['data']['messageTimestamp']=1;assert wa.parse_event(e,cfg) is None
+
+
+def test_direct_and_silence(browser,local_key,monkeypatch):
+    client,factory,cid,path,data=setup(browser,monkeypatch)
+    calls=[]
+    monkeypatch.setattr(engine,'model_plan',lambda *a:(calls.append(a) or plan(('d1','turn_on','null')),{}))
+    monkeypatch.setattr(engine,'dispatch',lambda *a:('accepted','OK'))
+    monkeypatch.setattr(wa,'evolution',lambda *a:None)
+    p=f'/webhooks/whatsapp/{cid}';h={'X-Savant-Webhook-Token':TOKEN}
+    def send(text,mid):assert client.post(p,json=event(text,mid=mid),headers=h).status_code==202
+    send('Savant, acenda','1');send('Agora apague','2');send('Colocamos o Savant para rodar','3')
+    assert len(calls)==1
+    assert client.post(path,json={**data,'interaction_mode':'continuous'}).status_code==200
+    send('Savant, acenda','4');send('Agora apague','5');assert len(calls)==3
+    send('Savant, fique em silêncio','6');send('Agora apague','7');assert len(calls)==3
+    send('Savant, acenda','8');assert len(calls)==4

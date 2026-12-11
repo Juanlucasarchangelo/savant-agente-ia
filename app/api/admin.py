@@ -2,6 +2,9 @@ import hashlib
 import hmac
 import re
 import secrets
+import math
+from threading import Lock
+from time import monotonic
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -25,6 +28,11 @@ router = APIRouter(include_in_schema=False)
 COOKIE = "imbr_admin_session"
 SESSION_SECONDS = 8 * 60 * 60
 ITERATIONS = 600_000
+LOGIN_LIMIT = 5
+LOGIN_WINDOW = 300
+_login_lock = Lock()
+# Fixed dummy hash: unknown accounts incur the same password derivation cost.
+_DUMMY_HASH = f"pbkdf2_sha256${ITERATIONS}${'00' * 16}${'00' * 32}"
 PAGE = Path(__file__).resolve().parent.parent / "web" / "admin.html"
 
 
@@ -139,10 +147,25 @@ def setup(payload: Setup, request: Request, db: Session = Depends(get_db)):
 
 @router.post("/admin/login", dependencies=[Depends(local_only)])
 def login(payload: Login, request: Request, db: Session = Depends(get_db)):
-    admin = db.scalar(select(AdminUser).where(AdminUser.email == payload.email.strip().lower()))
-    if not admin or not verify_password(payload.password, admin.password_hash):
-        raise HTTPException(401, "E-mail ou senha inválidos.")
-    return new_session(request, db, admin)
+    # Single local administrator: one bounded bucket, independent of submitted email.
+    # Serialize checks so concurrent requests cannot bypass the limit.
+    with _login_lock:
+        failures = getattr(request.app.state, "admin_login_failures", [])
+        current = monotonic()
+        failures = [t for t in failures if current - t < LOGIN_WINDOW]
+        request.app.state.admin_login_failures = failures
+        if len(failures) >= LOGIN_LIMIT:
+            retry = max(1, math.ceil(LOGIN_WINDOW - (current - failures[0])))
+            raise HTTPException(429, "Muitas tentativas de acesso. Tente novamente em alguns minutos.",
+                                headers={"Retry-After": str(retry), "Cache-Control": "no-store"})
+        admin = db.scalar(select(AdminUser).where(AdminUser.email == payload.email.strip().lower()))
+        valid = verify_password(payload.password, admin.password_hash if admin else _DUMMY_HASH)
+        if not admin or not valid:
+            failures.append(monotonic())
+            raise HTTPException(401, "E-mail ou senha inválidos.")
+        response = new_session(request, db, admin)
+        failures.clear()
+        return response
 
 
 @router.post("/admin/logout", dependencies=[Depends(local_only)])

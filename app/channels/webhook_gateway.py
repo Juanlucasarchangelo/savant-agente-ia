@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+MAX_IN_FLIGHT = 16
 MAX_BODY = 16 * 1024 * 1024
 UPSTREAM = 'http://127.0.0.1:8000'
 WEBHOOK_PATH = re.compile(
@@ -30,6 +31,7 @@ def create_app(transport=None):
             transport=transport,
         ) as client:
             app.state.upstream = client
+            app.state.active = 0
             yield
 
     gateway = FastAPI(
@@ -50,6 +52,15 @@ def create_app(transport=None):
             return JSONResponse({'detail': 'Não autorizado.'}, status_code=401)
         if request.headers.get('content-encoding', 'identity').lower() != 'identity':
             return JSONResponse({'detail': 'Formato não suportado.'}, status_code=415)
+        if request.app.state.active >= MAX_IN_FLIGHT:
+            return JSONResponse({'detail': 'Serviço ocupado.'}, status_code=429)
+        request.app.state.active += 1
+        try:
+            return await relay(request, path, tokens[0])
+        finally:
+            request.app.state.active -= 1
+
+    async def relay(request, path, token):
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > MAX_BODY:
@@ -60,7 +71,7 @@ def create_app(transport=None):
                 path,
                 content=bytes(body),
                 headers={'Content-Type': 'application/json',
-                         'X-Savant-Webhook-Token': tokens[0]},
+                         'X-Savant-Webhook-Token': token},
             )
         except httpx.RequestError:
             # Do not retry: the main application might have accepted the event.

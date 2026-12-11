@@ -14,7 +14,10 @@ from sqlalchemy.orm import Session
 
 from app.api.admin import current_admin, require_admin, local_only, find_client, get_integration
 from app.agent.models import AISettings, LabRun
-from app.agent import engine
+from app.agent.whatsapp_models import WhatsAppConfig
+from app.agent import engine, personality
+from app.memory import service as memory
+from app.knowledge import service as knowledge
 from app.database.connection import get_db
 from app.savant import catalog as crypto
 from app.savant.models import SavantIntegration
@@ -102,7 +105,15 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
     except IntegrityError:
         db.rollback(); raise HTTPException(409,'Execução já registrada. Não reenvie o comando.') from None
     metrics={}; labels=[]; status='blocked'; answer='Não foi possível concluir. Nenhum comando enviado.'; ai_ms=None; savant_ms=None
-    context_token=engine.request_context.set({'timezone':tz,'agora':local_now.isoformat(timespec='seconds'),'historico_recente':history})
+    owner=f'admin:{admin_id}'
+    preferences=memory.read_context(db,cid,owner)
+    references=knowledge.retrieve(db,message)
+    style=personality.configuration(db,cid)
+    wa_config=db.get(WhatsAppConfig,cid)
+    assistant_name=wa_config.assistant if wa_config else "Savant"
+    db.commit()
+    plan={}
+    context_token=engine.request_context.set({'_cache_partition':cid,'timezone':tz,'agora':local_now.isoformat(timespec='seconds'),'historico_recente':history,'preferencias':preferences,'conhecimento_tecnico':references,'nome_usuario':admin.name,'nome_assistente':assistant_name,'personalidade':personality.presentation(style)})
     try:
         begin=perf_counter()
         try: plan,metrics=engine.model_plan(key,model,effort,cat,message)
@@ -137,7 +148,9 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
         answer='Não foi possível confirmar a execução. Confira os equipamentos antes de repetir.' if status=='unknown' else 'Falha ao preparar o pedido. Nenhum comando enviado.'
     finally:
         engine.request_context.reset(context_token)
+    answer=personality.format_confirmation(answer,status,style,plan=plan)
     data={'request_id':rid,'status':status,'reply':answer,'actions':labels,'model':model,'physical_confirmation':False,
           'metrics':{**metrics,'ai_ms':ai_ms,'savant_ms':savant_ms,'total_ms':round((perf_counter()-started)*1000)}}
     row=db.get(LabRun,rid);row.status=status;row.result=data;db.commit()
+    memory.save(db,cid,owner,admin.name,plan,message,status,rid,local_now.date().isoformat(),allow_shared=True)
     return result(data)
