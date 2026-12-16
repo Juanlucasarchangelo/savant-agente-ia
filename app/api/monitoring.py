@@ -177,3 +177,69 @@ def installation_costs(request:Request, db:Session=Depends(get_db),
         if row['count'] and not row['token_samples']:row['total_tokens']=None
     rows=sorted(totals.values(),key=lambda r:(r['openai_usd'] is None,-(r['openai_usd'] or 0),r['client'].casefold()))
     return JSONResponse(dict(rows=rows,start=start.isoformat(),end=end.isoformat(),period=period,currency='USD'),headers={'Cache-Control':'no-store'})
+
+
+@router.get('/monitoring/monthly-costs')
+def monthly_costs(request:Request, db:Session=Depends(get_db),
+    year:int|None=Query(None,ge=2000,le=9998), client_id:UUID|None=None):
+    """Aggregate recorded OpenAI costs by installation and UTC calendar month.
+
+    Read-only; stream historical records without the monitoring page limit.
+    Missing usage is never substituted with a fabricated estimate.
+    """
+    require_admin(request,db)
+    today=datetime.now(timezone.utc).date()
+    year=today.year if year is None else year
+    if year>today.year:
+        raise HTTPException(422,'Selecione o ano atual ou um ano anterior.')
+    end=today if year==today.year else date(year,12,31)
+    lo=datetime(year,1,1)
+    hi=datetime.combine(end+timedelta(days=1),datetime.min.time())
+    months=list(range(1,end.month+1))
+
+    def bucket():
+        return dict(count=0,estimated=0,token_samples=0,total_tokens=0,
+                    whatsapp=0,lab=0,_cost=Decimal(0))
+
+    def combine(items):
+        out=bucket()
+        for item in items:
+            for key in out:out[key]+=item[key]
+        return out
+
+    def public(item):
+        out={key:value for key,value in item.items() if key!='_cost'}
+        out['openai_usd']=float(item['_cost']) if item['estimated'] or not item['count'] else None
+        if item['count'] and not item['token_samples']:out['total_tokens']=None
+        return out
+
+    clients=select(Client.id,Client.name)
+    if client_id:clients=clients.where(Client.id==str(client_id))
+    names=dict(db.execute(clients.order_by(Client.name,Client.id)).all())
+    if client_id and str(client_id) not in names:
+        raise HTTPException(404,'Instalação não encontrada.')
+    totals={cid:{month:bucket() for month in months} for cid in names}
+    for model,channel in ((WhatsAppRun,'whatsapp'),(LabRun,'lab')):
+        q=select(model.client_id,model.created_at,model.result).where(model.created_at>=lo,model.created_at<hi)
+        if client_id:q=q.where(model.client_id==str(client_id))
+        for cid,created,result in db.execute(q.execution_options(yield_per=500)):
+            if cid not in totals:continue
+            row=totals[cid][created.month]
+            row['count']+=1;row[channel]+=1
+            r=result if isinstance(result,dict) else {}
+            m=r.get('metrics') if isinstance(r.get('metrics'),dict) else {}
+            model_name=r.get('model')
+            value=estimate(model_name,m) if isinstance(model_name,str) else None
+            if value is not None:
+                row['_cost']+=Decimal(str(value));row['estimated']+=1
+            n=tokens(m.get('total_tokens'))
+            if n is not None:row['total_tokens']+=n;row['token_samples']+=1
+    rows=[dict(client_id=cid,client=name,
+               months=[dict(month=month,**public(totals[cid][month])) for month in months],
+               total=public(combine(totals[cid].values()))) for cid,name in names.items()]
+    rows.sort(key=lambda r:(r['total']['openai_usd'] is None,-(r['total']['openai_usd'] or 0),r['client'].casefold(),r['client_id']))
+    monthly=[dict(month=month,**public(combine(totals[cid][month] for cid in totals))) for month in months]
+    total=public(combine(item for by_month in totals.values() for item in by_month.values()))
+    return JSONResponse(dict(year=year,current_year=today.year,current_month=today.month,
+        start=lo.date().isoformat(),end=end.isoformat(),months=months,rows=rows,
+        monthly=monthly,total=total,currency='USD',timezone='UTC'),headers={'Cache-Control':'no-store'})

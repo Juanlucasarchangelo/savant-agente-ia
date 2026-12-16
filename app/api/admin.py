@@ -190,9 +190,26 @@ def require_admin(request: Request, db: Session):
         raise HTTPException(401, "Entre novamente para continuar.")
 
 
-def client_data(client: Client):
+def client_data(client: Client, integration=None):
+    configured = bool(integration and integration.catalog and integration.encrypted_token)
+    status = 'disabled' if client.administratively_disabled else 'active' if configured else 'pending'
     return {"id": client.id, "slug": client.slug, "name": client.name,
-            "timezone": client.timezone, "is_active": client.is_active}
+            "timezone": client.timezone, "is_active": client.is_active,
+            "status": status, "administratively_disabled": client.administratively_disabled}
+
+
+class ClientStatusInput(BaseModel):
+    enabled: bool
+
+
+@router.post('/admin/clients/{client_id}/status', dependencies=[Depends(local_only)])
+def set_client_status(client_id: str, payload: ClientStatusInput, request: Request, db: Session = Depends(get_db)):
+    require_admin(request, db)
+    client = find_client(db, client_id)
+    client.administratively_disabled = not payload.enabled
+    result = client_data(client, get_integration(db, client_id))
+    db.commit()
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
 
 @router.get("/favicon.ico")
@@ -204,7 +221,16 @@ def favicon():
 def clients(request: Request, db: Session = Depends(get_db)):
     require_admin(request, db)
     rows = db.scalars(select(Client).order_by(Client.name, Client.id)).all()
-    return JSONResponse({"clients": [client_data(row) for row in rows]}, headers={"Cache-Control": "no-store"})
+    try:
+        integrations = {row.client_id: row for row in db.scalars(select(SavantIntegration)).all()}
+        data = {"clients": [client_data(row, integrations.get(row.id)) for row in rows]}
+    except DBAPIError as exc:
+        args = getattr(exc.orig, 'args', ())
+        if not args or (args[0] != 1146 and str(args[0]) != 'no such table: savant_integrations'):
+            integration_db_error(db, exc)
+        db.rollback()
+        data = {"clients": [client_data(row) for row in rows], "warning": "Banco desatualizado: execute python -m alembic upgrade head."}
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/admin/clients", dependencies=[Depends(local_only)])
@@ -212,7 +238,7 @@ def create_client(payload: ClientInput, request: Request, db: Session = Depends(
     require_admin(request, db)
     try:
         client, created = register_client(db, slug=payload.slug, name=payload.name, timezone=payload.timezone)
-        result = client_data(client)
+        result = client_data(client, get_integration(db, client.id))
         db.commit()
     except ValueError as exc:
         db.rollback()
@@ -267,7 +293,7 @@ def savant_details(client_id: str, request: Request, db: Session = Depends(get_d
     require_admin(request, db)
     client = find_client(db, client_id)
     row = get_integration(db, client_id)
-    return JSONResponse({'client': client_data(client), **integration_data(row)}, headers={'Cache-Control': 'no-store'})
+    return JSONResponse({'client': client_data(client, row), **integration_data(row)}, headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/admin/clients/{client_id}/savant', dependencies=[Depends(local_only)])

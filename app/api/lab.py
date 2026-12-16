@@ -80,6 +80,7 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
     admin_id=admin.id; cid=str(payload.client_id); rid=str(payload.request_id); message=payload.message.strip()
     if not message: raise HTTPException(422,'Informe uma mensagem.')
     client=find_client(db,cid)
+    if client.administratively_disabled: raise HTTPException(403, 'Instalação desativada pelo administrador. Atendimento bloqueado.')
     tz=client.timezone
     old=db.get(LabRun,rid)
     if old:
@@ -115,6 +116,8 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
     plan={}
     context_token=engine.request_context.set({'_cache_partition':cid,'timezone':tz,'agora':local_now.isoformat(timespec='seconds'),'historico_recente':history,'preferencias':preferences,'conhecimento_tecnico':references,'nome_usuario':admin.name,'nome_assistente':assistant_name,'personalidade':personality.presentation(style)})
     try:
+        if find_client(db,cid).administratively_disabled: raise engine.AgentError('Instalação desativada pelo administrador. Nenhum comando enviado.')
+        db.rollback()
         begin=perf_counter()
         try: plan,metrics=engine.model_plan(key,model,effort,cat,message)
         finally: ai_ms=round((perf_counter()-begin)*1000)
@@ -123,6 +126,9 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
             status='reply';answer=plan['reply'] or 'Como posso ajudar?'
         else:
             # Check that the connection/catalog did not change while the model was working.
+            db.rollback()
+            live_client=find_client(db,cid)
+            if live_client.administratively_disabled: raise engine.AgentError('Instalação desativada pelo administrador. Nenhum comando enviado.')
             fresh=db.get(SavantIntegration,cid,populate_existing=True)
             if not fresh or fresh.revision!=revision or not fresh.catalog or fresh.catalog.get('version')!=cat.get('version'):
                 raise engine.AgentError('O catálogo ou a conexão mudou. Nenhum comando enviado; tente novamente.')

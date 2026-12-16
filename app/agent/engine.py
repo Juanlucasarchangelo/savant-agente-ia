@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import quote
 
 import httpx
+from app.core.diagnostics import http_status, transport_error
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
@@ -151,7 +152,7 @@ def model_plan(key, model, effort, cat, message):
         with httpx.Client(timeout=httpx.Timeout(60,connect=5),follow_redirects=False,trust_env=False) as http:
             response = http.post('https://api.openai.com/v1/responses',headers={'Authorization':'Bearer '+key},json=payload)
         if response.status_code != 200:
-            raise AgentError(f'OpenAI retornou HTTP {response.status_code}. Confira chave, modelo e esforço de raciocínio.')
+            raise AgentError(http_status('OpenAI', response.status_code) + ' Confira chave, modelo e esforço de raciocínio.')
         data = response.json()
         if data.get('status') != 'completed':
             raise AgentError('A IA não concluiu o plano. Nenhum comando enviado.')
@@ -171,8 +172,10 @@ def model_plan(key, model, effort, cat, message):
         metrics['cache_write_12h_tokens'] = writes.get('ttl_12h_tokens')
         metrics['reasoning_tokens'] = (usage.get('output_tokens_details') or {}).get('reasoning_tokens')
         return plan, metrics
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        raise AgentError('Falha na comunicação ou resposta da OpenAI. Nenhum comando enviado.') from None
+    except httpx.HTTPError as exc:
+        raise AgentError(transport_error('OpenAI', exc) + ' Nenhum comando enviado.') from None
+    except (ValueError, KeyError, TypeError):
+        raise AgentError('OpenAI: resposta inválida. Nenhum comando enviado.') from None
 
 
 def check_schema(schema, value):
@@ -396,9 +399,9 @@ def dispatch(url, token, requests):
                 response=http.post(normalize_url(url)+path,json=body,headers={'Authorization':'Bearer '+token})
             else: response=http.request(method,normalize_url(url)+path,json=body,headers={'Authorization':'Bearer '+token})
         if response.status_code in (400,401,403,404,409,422,429):
-            return 'rejected',f'O Savant não aceitou o pedido (HTTP {response.status_code}).'
+            return 'rejected',http_status('API Savant (execução)', response.status_code)
         if response.status_code!=202 and not (kind in ('batch','scene','scene_create','scene_update','scene_delete') and response.status_code==200) and not (kind=='scene_create' and response.status_code==201):
-            return 'unknown',f'Resposta inesperada do Savant (HTTP {response.status_code}). Confira antes de repetir.'
+            return 'unknown',http_status('API Savant (execução)', response.status_code) + ' Confira os equipamentos antes de repetir.'
         data=response.json()
         if not isinstance(data,dict) or data.get('error'):
             return 'unknown','O retorno do Savant não confirmou o envio. Confira antes de repetir.'
@@ -413,5 +416,7 @@ def dispatch(url, token, requests):
             accepted=sum(1 for i,a in enumerate(expected) if isinstance(rows,list) and len([r for r in rows if isinstance(r,dict) and r.get('index')==i])==1 and any(isinstance(r,dict) and r.get('index')==i and r.get('device_id')==a['device_id'] and r.get('action')==a['action'] and r.get('status_code')==202 and r.get('delivery')=='sent_not_confirmed' for r in rows))
             if accepted != len(expected): return 'partial',f'{accepted} de {len(expected)} comandos aceitos. Confira os demais antes de repetir.'
         return 'accepted','Pronto, encaminhei o pedido ao Savant.'
-    except (httpx.HTTPError,ValueError,TypeError):
-        return 'unknown','Não consegui confirmar o envio ao Savant. Confira os equipamentos antes de repetir.'
+    except httpx.HTTPError as exc:
+        return 'unknown',transport_error('API Savant (execução)', exc) + ' Confira os equipamentos antes de repetir.'
+    except (ValueError,TypeError):
+        return 'unknown','API Savant (execução): resposta inválida. Confira os equipamentos antes de repetir.'

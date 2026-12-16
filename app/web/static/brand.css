@@ -351,3 +351,169 @@ form .form-actions .primary{margin:0;min-width:172px}
 #overview .ov-costs th{position:sticky;top:0;background:var(--panel);z-index:1}
 #overview .ov-costs td:not(:first-child){font-variant-numeric:tabular-nums;white-space:nowrap}
 #overview .ov-cost-value{color:var(--amber);font-weight:600}
+
+.diagnostic-alert:not([hidden]){border:1px solid #b95b58;border-left:4px solid #ed8580;background:#302020;color:#ffd6d3;padding:12px 16px;border-radius:8px;margin:0 0 16px;overflow-wrap:anywhere;font-size:14px}
+.installation-toggle{margin-left:8px}
+
+.diagnostics-list:not([hidden]){display:grid;gap:8px;margin:12px 0;padding:0;list-style:none}.diagnostics-list li{padding:9px 12px;border-left:3px solid #777;background:#242424;border-radius:4px;overflow-wrap:anywhere}.diagnostics-list .diagnostic-error{color:#ffd6d3;border-color:#ed8580}.diagnostics-list .diagnostic-warning{color:#ffc734;border-color:#ffc734}.diagnostics-list .diagnostic-ok{color:#8cdaa5;border-color:#8cdaa5}
+
+/* Histórico financeiro — independente dos filtros e da paginação do monitoramento. */
+#financeView .finance-header,#financeView .finance-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#financeView .finance-header{margin-bottom:14px}
+#financeView .finance-header h1{font-size:32px;margin:4px 0}
+#financeView .finance-header .muted{font-size:13px;margin:4px 0}
+#financeView .finance-header button,#financeView .finance-filters button{min-height:36px;padding:8px 15px;border-radius:8px;font-size:13px;margin:0}
+#financeView .finance-filters,#financeView .finance-panel{padding:16px;margin:0 0 12px;border-radius:12px;min-width:0}
+#financeView .finance-filters form{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap}
+#financeView .finance-filters label,#financeView .finance-month label{font-size:12px;margin:0 0 5px}
+#financeView .finance-filters input,#financeView .finance-filters select,#financeView .finance-month select{min-height:36px;font-size:13px;margin:0;border-radius:8px;padding:7px 10px;width:auto;max-width:100%}
+#financeView #financeYear{width:110px}
+#financeView #financeClient{min-width:210px}
+#financeView .finance-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;grid-auto-rows:1fr;margin:0 0 12px}
+#financeView .finance-metrics .metric{display:grid;grid-template-rows:auto 1fr auto;gap:6px;min-height:100px;margin:0;padding:13px 15px;border-radius:10px}
+#financeView .finance-metrics strong{font:500 23px/1.2 var(--font-title);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;align-self:center}
+#financeView .finance-metrics .muted,#financeView .hint{font-size:12px;line-height:1.4}
+#financeView .finance-panel h2{font-size:18px;margin:0 0 5px;font-weight:500}
+#financeView .finance-panel-head{margin-bottom:10px}
+#financeView .table-wrap{overflow:auto;max-height:55vh;min-width:0}
+#financeView th,#financeView td{font-size:12px;padding:10px;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right}
+#financeView th:first-child,#financeView td:first-child{text-align:left;position:sticky;left:0;background:var(--panel);z-index:1;min-width:165px}
+#financeView thead th{position:sticky;top:0;background:var(--panel);z-index:2}
+#financeView thead th:first-child{z-index:3}
+#financeView tfoot td{font-weight:600;color:var(--amber);background:var(--panel);border-top:1px solid #494949}
+#financeView .finance-matrix tbody td:last-child{color:var(--amber);font-weight:600}
+#financeView .finance-note{max-width:none;margin:10px 0}
+@media(max-width:1050px){#financeView .finance-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:420px){#financeView .finance-metrics{grid-template-columns:1fr}#financeView #financeClient{min-width:0;width:100%}}
+
+/* Responsividade transversal — desktop preservado; tablet e celular sem rolagem da página no eixo X. */
+.mobile-menu-toggle{display:none}
+:where(.content>section,.content article,.content form,.content fieldset,.content details,.content summary,.content .table-wrap){min-width:0;max-width:100%}
+.content button{max-width:100%;overflow-wrap:anywhere}
+.content textarea,.content input,.content select{max-width:100%}
+.content pre,.content code{overflow-wrap:anywhere;white-space:pre-wrap}
+.content audio,.content video,.content img{max-width:100%}
+.table-wrap{overscroll-behavior-x:contain;scrollbar-width:auto}
+/* A tabela comparativa permanece tabular, com rolagem interna. */
+@media(max-width:1150px){
+  #financeView .finance-filters form>div{min-width:0;max-width:100%}
+  #financeView #financeClient{max-width:100%}
+  .section-header>div,.ov-header>div,.mon-header>div,.finance-header>div,.finance-panel-head>div{min-width:0}
+  #savantView .installation-section-label{overflow-wrap:anywhere}
+}
+@media(max-width:900px){
+  body:has(>#dashboard:not([hidden])){display:block}
+  .workspace{display:block}
+  .topbar{height:auto;min-height:48px;padding:10px 18px;gap:8px;flex-wrap:wrap}
+  .topbar>.eyebrow{display:none}
+  .breadcrumb{font-size:13px;gap:8px;flex-wrap:wrap}
+  .sidebar{position:relative;width:100%;height:auto;min-height:0;overflow:visible;border-right:0;border-bottom:1px solid var(--line);padding:12px 18px}
+  .sidebar-brand{justify-content:space-between;gap:12px;padding:0;min-width:0}
+  .sidebar-brand img{width:152px;max-width:58%;height:auto}
+  .mobile-menu-toggle{display:inline-flex;min-height:44px;min-width:90px;padding:9px 14px;font-size:14px;border-radius:9px;flex:none}
+  .mobile-menu-icon{font-size:18px;line-height:1}
+  .sidebar>.eyebrow{display:none}
+  .sidebar:not(.mobile-menu-open) nav,.sidebar:not(.mobile-menu-open) .sidebar-foot{display:none}
+  .sidebar nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin-top:12px}
+  .nav-item{width:100%;min-height:44px;padding:10px 12px;font-size:14px;overflow-wrap:anywhere}
+  .sidebar-foot{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px;padding:10px 0 0}
+  .sidebar-foot>.eyebrow,#account{display:none}
+  .sidebar-foot button{width:auto;min-height:44px;margin:0 0 0 auto}
+  .content{padding:24px 18px 48px;max-width:100%}
+  .section-header{flex-wrap:wrap;gap:12px;margin-bottom:20px}
+  .section-header.compact{align-items:flex-start}
+  .section-header button{flex-shrink:1}
+  .form-actions{flex-wrap:wrap}
+  .form-actions button,.field-inline button{min-height:44px}
+  .table-wrap table{min-width:560px}
+  #overview .ov-costs table{min-width:640px}
+  #overview .ov-history table{min-width:620px}
+  #financeView .finance-matrix table{min-width:900px}
+  #financeView .finance-panel:not(:has(.finance-matrix)) table{min-width:680px}
+  #monitoringView .monitor-table{min-width:840px}
+  .table-wrap{margin-top:12px}
+  #savantView #catalogResults .table-wrap,#overview .ov-costs .table-wrap,#overview .ov-history .table-wrap,#financeView .table-wrap,#monitoringView .table-wrap{max-height:none}
+  #overview .ov-grid,#monitoringView #monMetrics,#monitoringView #monAdvanced,#financeView .finance-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #overview .ov-header,#monitoringView .mon-header,#financeView .finance-header,#financeView .finance-panel-head,#savantView .installation-header{flex-wrap:wrap;align-items:flex-start}
+  #overview .ov-cost-period,#monitoringView .mon-toolbar{min-width:0;max-width:100%;flex-wrap:wrap}
+  #financeView .finance-filters form>div{flex:1 1 160px}
+  #financeView #financeClient,#financeView #financeYear{width:100%;min-width:0}
+  #financeView .finance-matrix th:first-child,#financeView .finance-matrix td:first-child{min-width:125px;max-width:155px;white-space:normal;overflow-wrap:anywhere}
+  #monitoringView #monDetail:not([hidden]){inset:10px;width:auto;max-width:none;padding:16px;overscroll-behavior:contain}
+  #monitoringView #monDetail .section-header{top:-16px;flex-direction:row;align-items:center}
+}
+@media(max-width:600px){
+  html,body{font-size:15px}
+  .topbar{padding:9px 12px}
+  .sidebar{padding:10px 12px}
+  .content{padding:18px 12px 36px}
+  h1,#overview .ov-header h1,#monitoringView .mon-header h1,#financeView .finance-header h1,#savantView .installation-header h1{font-size:27px;line-height:1.2}
+  h2{font-size:21px}h3{font-size:18px}
+  .section-header{gap:10px;margin-bottom:16px}
+  .card,.settings-card,#monitoringView .card.spaced,#monitoringView #monFilterPanel,#financeView .finance-panel,#financeView .finance-filters,#overview .ov-panel{padding:13px;border-radius:12px}
+  .form-grid,#monitoringView #monFilterPanel .form-grid,#overview .ov-split{grid-template-columns:minmax(0,1fr);gap:12px}
+  .form-actions{gap:8px;padding-top:12px;margin-top:16px;justify-content:stretch}
+  .form-actions button,form .form-actions .primary,#savantView .form-actions .primary{width:100%;min-width:0;min-height:44px}
+  .field-inline{width:100%;flex-wrap:wrap;gap:8px}
+  .field-inline input,.field-inline button{flex:1 1 100%;width:100%;min-height:44px}
+  .field input:not([type=checkbox]),.field select,.field textarea,#savantView .field input:not([type=checkbox]),#savantView .field select,#savantView .field textarea,#monitoringView .field input,#monitoringView .field select,#financeView .finance-filters input,#financeView .finance-filters select,#financeView .finance-month select,#overview .ov-cost-period select{font-size:16px;min-height:44px;max-width:100%}
+  #savantView .field select[multiple]{min-height:120px}
+  #overview .ov-header button,#monitoringView .mon-toolbar button,#financeView .finance-header button,#financeView .finance-filters button,#savantView #backSavant,#savantView #syncSavant,#savantView .field-inline button,#savantView .form-actions button{min-height:44px}
+  #overview .ov-cost-period{width:100%;justify-content:flex-start}
+  #overview .ov-cost-period select{flex:1 1 120px;min-width:0}
+  #overview .ov-grid>.metric,#monitoringView .metrics>.metric,#financeView .finance-metrics .metric{min-height:100px;padding:11px;gap:5px}
+  #overview .ov-grid strong,#monitoringView .metrics>.metric>strong,#financeView .finance-metrics strong{font-size:21px;overflow-wrap:anywhere}
+  #savantView #catalogMetrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #savantView .installation-section>article.card{padding:12px}
+  #savantView .installation-section>summary{padding:12px;min-height:64px}
+  #savantView .installation-section-label h2{font-size:16px}
+  #financeView .finance-filters form>div,#financeView .finance-filters form>button{flex:1 1 100%;width:100%}
+  #financeView .finance-month{width:100%;min-width:0}
+  #financeView .finance-month select{width:100%}
+  #financeView .finance-matrix th:first-child,#financeView .finance-matrix td:first-child{min-width:100px;max-width:120px}
+  #financeView .finance-panel:not(:has(.finance-matrix)) th:first-child,#financeView .finance-panel:not(:has(.finance-matrix)) td:first-child{min-width:100px;max-width:120px;white-space:normal}
+  #monitoringView .mon-toolbar{width:100%}
+  #monitoringView .mon-toolbar button{flex:1 1 0;white-space:normal}
+  .mon-pagination{justify-content:space-between;gap:6px}
+  .mon-pagination button{min-height:44px;padding:8px 12px}
+  #monitoringView #monDetail:not([hidden]){inset:0;width:100%;border-radius:0;padding:14px;max-width:100%;box-shadow:none}
+  #monitoringView #monDetail .section-header{top:-14px;gap:8px}
+  #monitoringView #monDetail .section-header button{min-height:44px}
+  .auth-wrap{padding:18px 12px;min-height:calc(100vh - 56px)}
+  .auth-card{padding:20px;width:100%;max-width:460px}
+  .auth-card h1{font-size:30px}
+  .topbar .brand{gap:9px;max-width:100%}
+  .topbar .brand img{width:clamp(105px,36vw,152px);max-width:48%}
+  .topbar .brand-label{font-size:14px;padding-left:9px;overflow-wrap:anywhere}
+  /* As duas listas operacionais mais frequentes viram cartões; nenhuma coluna é escondida. */
+  #clientsView .table-wrap,#monitoringView .mon-history .table-wrap{overflow:visible}
+  #clientsView .table-wrap table,#monitoringView .monitor-table{min-width:0;width:100%;display:block}
+  #clientsView table thead,#monitoringView .monitor-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  #clientRows,#monRows{display:grid;gap:10px;width:100%}
+  #clientRows tr,#monRows tr{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2)}
+  #clientRows td,#monitoringView #monRows td{display:flex;align-items:baseline;justify-content:space-between;gap:10px;width:auto;max-width:none;min-width:0;border:0;padding:4px 0;white-space:normal;text-align:right;overflow-wrap:anywhere;font:inherit;font-size:13px}
+  #clientRows td::before,#monRows td::before{color:var(--muted);font:500 12px/1.4 var(--font-ui);text-align:left;flex:0 0 35%;white-space:normal}
+  #clientRows td:nth-child(1)::before{content:'Instalação'} #clientRows td:nth-child(2)::before{content:'Identificador'} #clientRows td:nth-child(3)::before{content:'Fuso horário'} #clientRows td:nth-child(4)::before{content:'Status'}
+  #monRows td:nth-child(1)::before{content:'Data / hora'} #monRows td:nth-child(2)::before{content:'Instalação / canal'} #monRows td:nth-child(3)::before{content:'Usuário / pedido'} #monRows td:nth-child(4)::before{content:'Resultado'} #monRows td:nth-child(5)::before{content:'Processamento'} #monRows td:nth-child(6)::before{content:'Tokens'} #monRows td:nth-child(7)::before{content:'OpenAI (USD)'}
+  #clientRows td:last-child,#monitoringView #monRows td:last-child{display:flex;flex-wrap:wrap;justify-content:flex-end;border-top:1px solid var(--line);padding-top:10px;margin-top:3px;gap:8px}
+  #clientRows td:last-child button{flex:1 1 110px;margin:0;white-space:normal;min-height:44px}
+  #monitoringView #monRows td:last-child button{width:100%;min-height:44px;font-size:13px}
+  #monitoringView #monRows td:nth-child(3){display:block;text-align:left;font-size:14px;line-height:1.5}
+  #monitoringView #monRows td:nth-child(3)::before{display:block;margin-bottom:4px}
+  #monRows td>*,#clientRows td>*{min-width:0;overflow-wrap:anywhere}
+}
+@media(max-width:380px){
+  .sidebar nav{grid-template-columns:1fr}
+  .content{padding:16px 10px 32px}
+  #overview .ov-grid,#monitoringView #monMetrics,#monitoringView #monAdvanced,#financeView .finance-metrics,#savantView #catalogMetrics,#labView .metrics{grid-template-columns:minmax(0,1fr)}
+  #clientRows td,#monitoringView #monRows td{gap:7px}
+  #clientRows td::before,#monRows td::before{flex-basis:32%}
+}
+@media(prefers-reduced-motion:reduce){.content{scroll-behavior:auto}}
+/* Espaço disponível entre 901 e 1150px: ações de conhecimento não empurram o conteúdo. */
+@media(max-width:1150px){
+  #knowledgeView .section-header{flex-wrap:wrap}
+  #knowledgeView .section-header>.field-inline{flex-wrap:wrap;max-width:100%;min-width:0}
+  #knowledgeView .section-header>.field-inline button{flex:0 1 auto;white-space:normal}
+}
+@media(max-width:600px){#knowledgeView .section-header>.field-inline button{flex:1 1 100%}}

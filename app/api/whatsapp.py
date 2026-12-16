@@ -7,12 +7,13 @@ import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
+from app.core.diagnostics import transport_error
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
@@ -56,6 +57,72 @@ class ConfigInput(BaseModel):
 @router.get('/admin/clients/{cid}/whatsapp',dependencies=[Depends(local_only)])
 def get_config(cid:UUID, request:Request, db:Session=Depends(get_db)):
     require_admin(request,db);find_client(db,str(cid));return public(db.get(WhatsAppConfig,str(cid)))
+
+@router.get('/admin/clients/{cid}/whatsapp/diagnostics', dependencies=[Depends(local_only)])
+def diagnose_whatsapp(cid: UUID, request: Request, db: Session = Depends(get_db)):
+    """Read saved Evolution state only; never transmit a WhatsApp message."""
+    require_admin(request, db)
+    cid = str(cid)
+    client = find_client(db, cid)
+    cfg = db.get(WhatsAppConfig, cid)
+    savant = db.get(SavantIntegration, cid)
+    checks = []
+    def add(level, message): checks.append({'level': level, 'message': message})
+    if client.administratively_disabled: add('error', 'Instalação desativada pelo administrador.')
+    if not cfg:
+        add('error', 'WhatsApp: configuração ainda não salva.')
+        return {'checks': checks}
+    if not cfg.enabled: add('error', 'WhatsApp: atendimento desabilitado na instalação.')
+    if not cfg.groups: add('error', 'WhatsApp: nenhum grupo autorizado.')
+    if not cfg.encrypted_groq: add('warning', 'Groq: chave não configurada. Áudios não serão transcritos.')
+    if not savant or not savant.catalog: add('error', 'Savant: conexão ou catálogo pendente.')
+    if not db.get(AISettings, 1): add('error', 'OpenAI: configuração pendente.')
+    last = db.scalar(select(WhatsAppRun.created_at).where(WhatsAppRun.client_id == cid).order_by(WhatsAppRun.created_at.desc()).limit(1))
+    if last: add('info', 'Último evento registrado: ' + last.isoformat() + ' UTC.')
+    else: add('warning', 'Nenhum evento registrado. Verifique o túnel do agente, grupo autorizado e envio da Evolution.')
+    base, instance, encrypted, expected_hash = cfg.base_url, cfg.instance, cfg.encrypted_key, cfg.webhook_hash
+    savant_url = savant.base_url if savant else None
+    db.rollback()
+    try:
+        key = crypto.decrypt_token(encrypted)
+    except crypto.CatalogError as exc:
+        add('error', 'Evolution: ' + str(exc)); return {'checks': checks}
+    suffix = '/' + quote(instance, safe='')
+    with httpx.Client(timeout=httpx.Timeout(10, connect=5), follow_redirects=False, trust_env=False) as http:
+        for kind, path in [('conexão', '/instance/connectionState'), ('webhook', '/webhook/find')]:
+            try:
+                response = http.get(base + path + suffix, headers={'apikey': key})
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict): raise ValueError()
+                if kind == 'conexão':
+                    state = data.get('instance')
+                    if isinstance(state, dict) and state.get('state') == 'open': add('ok', 'Evolution: instância conectada ao WhatsApp.')
+                    else: add('error', 'Evolution: instância não está conectada (estado diferente de open).')
+                    continue
+                if data.get('enabled') is not True: add('error', 'Evolution: webhook desabilitado.')
+                events = data.get('events')
+                if not isinstance(events, list) or 'MESSAGES_UPSERT' not in events: add('error', 'Evolution: evento MESSAGES_UPSERT ausente.')
+                if data.get('webhookByEvents') is not False or data.get('webhookBase64') is not False: add('error', 'Evolution: desabilite webhookByEvents e webhookBase64.')
+                u = urlsplit(data.get('url') or '')
+                if u.scheme != 'https' or not u.hostname or u.path != '/webhooks/whatsapp/' + cid or u.query or u.fragment or u.username or u.password:
+                    add('error', 'Evolution: URL do webhook inválida ou UUID diferente da instalação.')
+                elif savant_url and u.hostname == urlsplit(savant_url).hostname:
+                    add('error', 'Evolution: webhook aponta para o mesmo host da API Savant. Confira se usou o túnel do agente (porta 8001), não o do Savant.')
+                else:
+                    add('ok', 'Evolution: caminho do webhook corresponde à instalação. Confira se o domínio é o túnel atual do agente (porta 8001).')
+                headers = data.get('headers')
+                values = [v for k,v in headers.items() if isinstance(k,str) and k.lower()=='x-savant-webhook-token'] if isinstance(headers, dict) else []
+                if len(values)!=1 or not isinstance(values[0],str) or not hmac.compare_digest(digest(values[0]),expected_hash):
+                    add('error', 'Evolution: token do webhook ausente ou diferente do token salvo no agente.')
+                else: add('ok', 'Evolution: token do webhook corresponde ao salvo no agente.')
+            except httpx.HTTPError as exc:
+                add('error', transport_error('Evolution ('+kind+')', exc))
+            except (ValueError, TypeError):
+                add('error', 'Evolution ('+kind+'): resposta inválida ou incompatível.')
+    add('info', 'Consulta somente leitura. Não comprova que o túnel está acessível externamente nem que o WhatsApp entregará eventos.')
+    return {'checks': checks}
+
 
 @router.post('/admin/clients/{cid}/whatsapp',dependencies=[Depends(local_only)])
 def set_config(cid:UUID,p:ConfigInput,request:Request,db:Session=Depends(get_db)):
@@ -125,7 +192,8 @@ def claim(cid,token,body):
     with SessionLocal() as db:
         cfg=db.get(WhatsAppConfig,cid)
         if not cfg or not token or len(token)>256 or not hmac.compare_digest(cfg.webhook_hash,digest(token)):raise HTTPException(401,'Não autorizado.')
-        if not cfg.enabled:return None
+        client=db.get(Client,cid)
+        if not cfg.enabled or not client or client.administratively_disabled:return None
         evt=parse_event(body,cfg)
         if not evt:return None
         rid=digest(cid+'|'+cfg.instance+'|'+evt['group']+'|'+evt['mid'])
@@ -206,7 +274,14 @@ def process(cid,rid,revision,evt):
     with SessionLocal() as db:
         try:
             cfg=db.get(WhatsAppConfig,cid);client=db.get(Client,cid);s=db.get(SavantIntegration,cid);ai=db.get(AISettings,1)
-            if not cfg or not cfg.enabled or cfg.revision!=revision or not s or not s.catalog or not ai or not client:raise ValueError('Configuração indisponível')
+            if not client or client.administratively_disabled:
+                answer='Instalação desativada pelo administrador. Atendimento bloqueado.';return
+            if not cfg or not cfg.enabled or cfg.revision!=revision:
+                answer='WhatsApp desabilitado ou configuração alterada. Nenhum comando enviado.';return
+            if not s or not s.catalog:
+                answer='Savant: configure a conexão e sincronize o catálogo.';return
+            if not ai:
+                answer='OpenAI: configure a inteligência artificial.';return
             permissions=access.policy(db,cid)
             member=access.member_for(permissions,evt['sender'])
             if member is None:
@@ -224,9 +299,10 @@ def process(cid,rid,revision,evt):
                 if evt['audio']:
                     a=perf_counter()
                     try:message=audio_text(http,cfg,key,groq,evt,metrics)
-                    except (httpx.HTTPError,ValueError,TypeError):
+                    except (httpx.HTTPError,ValueError,TypeError) as exc:
                         # No reliable wake word: do not speak into the group or execute.
-                        answer='Não foi possível interpretar o áudio. Nenhum comando enviado.'
+                        service='Groq' if metrics.get('transcription_ms') is not None else 'Evolution (áudio)'
+                        answer=('Groq: chave não configurada.' if not groq else transport_error(service,exc)) + ' Não foi possível interpretar o áudio. Nenhum comando enviado.'
                         status='blocked';return
                     finally:metrics['audio_ms']=round((perf_counter()-a)*1000)
                 direct=addressed(message,cfg.assistant,evt['audio'])
@@ -240,6 +316,10 @@ def process(cid,rid,revision,evt):
                 references=knowledge.retrieve(db,message)
                 style=personality.configuration(db,cid)
                 db.commit()
+                live_client=db.get(Client,cid,populate_existing=True)
+                if not live_client or live_client.administratively_disabled:
+                    answer='Instalação desativada pelo administrador. Nenhum comando enviado.';return
+                db.commit()
                 local_now=datetime.now(ZoneInfo(tz))
                 plan={}
                 ctx=engine.request_context.set({'_cache_partition':cid,'timezone':tz,'agora':datetime.now(ZoneInfo(tz)).isoformat(timespec='seconds'),'historico_recente':history,'nome_usuario':display_name,'nome_assistente':cfg.assistant,'preferencias':preferences,'conhecimento_tecnico':references,'personalidade':personality.presentation(style),'acesso': 'restrito ao catálogo apresentado; cenas indisponíveis' if member['scope']=='restricted' else 'integral'})
@@ -252,6 +332,9 @@ def process(cid,rid,revision,evt):
                         raise engine.AgentError('Seu acesso não permite executar ou gerenciar cenas.')
                     req,labels=engine.compile_plan(permitted,plan,message,str(UUID(hex=rid[:32])))
                     if req:
+                        db.rollback()
+                        live_client=db.get(Client,cid,populate_existing=True)
+                        if not live_client or live_client.administratively_disabled:raise engine.AgentError('Instalação desativada pelo administrador. Nenhum comando enviado.')
                         fresh=db.get(WhatsAppConfig,cid,populate_existing=True); live=db.get(SavantIntegration,cid,populate_existing=True)
                         if not fresh or not fresh.enabled or fresh.revision!=revision or not live or live.revision!=srev or not live.catalog or live.catalog.get('version')!=cat.get('version'):raise engine.AgentError('A configuração mudou. Nenhum comando enviado.')
                         if access.policy(db,cid,fresh=True)['revision']!=permissions['revision']:
@@ -268,6 +351,9 @@ def process(cid,rid,revision,evt):
                 finally:engine.request_context.reset(ctx)
                 answer=personality.format_confirmation(answer,status,style,plan=plan)
                 # No automatic retries for a send or physical command.
+                db.rollback()
+                live_client=db.get(Client,cid,populate_existing=True)
+                if not live_client or live_client.administratively_disabled:return
                 latest=db.get(WhatsAppConfig,cid,populate_existing=True)
                 if not latest or not latest.enabled or latest.revision!=revision:return
                 if access.policy(db,cid,fresh=True)['revision']!=permissions['revision']:return
@@ -275,10 +361,13 @@ def process(cid,rid,revision,evt):
                 memory.save(db,cid,owner,display_name,plan,message,status,rid,local_now.date().isoformat())
                 a=perf_counter()
                 try:evolution(http,cfg,key,'/message/sendText',{'number':evt['group'],'text':'[IMBR] '+cfg.assistant+': '+answer});delivery='sent'
-                except (httpx.HTTPError,ValueError):delivery='unknown'
+                except (httpx.HTTPError,ValueError) as exc:
+                    delivery='unknown';answer += ' | ' + transport_error('Evolution (envio da resposta)', exc)
                 finally:
                     metrics['send_ms']=round((perf_counter()-a)*1000)
                     if delivery=='sent':metrics['response_ms']=round((perf_counter()-start)*1000)
+        except crypto.CatalogError as exc:
+            db.rollback();answer=str(exc);status='unknown' if dispatch_started else 'blocked'
         except Exception:
             db.rollback();status='unknown' if dispatch_started else 'blocked';answer='Falha ao processar a mensagem. Confira o resultado antes de repetir.' if dispatch_started else 'Não foi possível preparar a mensagem. Nenhum comando enviado.'
         finally:

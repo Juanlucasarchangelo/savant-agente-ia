@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from app.core.config import settings
+from app.core.diagnostics import http_status, transport_error
 
 KEY_PATH = Path(__file__).resolve().parents[2] / 'secrets' / 'savant-token.key'
 KEY_LOCK = Lock()
@@ -92,18 +93,16 @@ def fetch_catalog(base_url, token):
         with httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False, trust_env=False) as client:
             with client.stream('GET', normalize_url(base_url) + '/api/v1/catalog', headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}) as response:
                 if response.status_code in (401, 403):
-                    raise CatalogError('Acesso recusado pelo Savant. Confira a credencial e o Cloudflare.')
+                    raise CatalogError(http_status('API Savant (catálogo)', response.status_code) + ' Confira o token Bearer e o Cloudflare.')
                 if response.status_code != 200:
-                    raise CatalogError(f'O Savant retornou HTTP {response.status_code}.')
+                    raise CatalogError(http_status('API Savant (catálogo)', response.status_code))
                 raw = bytearray()
                 for chunk in response.iter_bytes():
                     raw.extend(chunk)
                     if len(raw) > MAX_BYTES:
                         raise CatalogError('Catálogo acima do limite de 2 MB.')
                 return validate_catalog(json.loads(raw))
-    except httpx.TimeoutException:
-        raise CatalogError('Tempo limite de conexão com o Savant.') from None
-    except httpx.HTTPError:
-        raise CatalogError('Não foi possível acessar a API Savant.') from None
+    except httpx.HTTPError as exc:
+        raise CatalogError(transport_error('API Savant (catálogo)', exc)) from None
     except (ValueError, UnicodeError):
         raise CatalogError('Resposta do Savant não é um catálogo JSON válido.') from None
