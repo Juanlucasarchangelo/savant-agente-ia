@@ -96,16 +96,16 @@ function renderMemory(){
     const row=document.createElement('tr');
     const owner=document.createElement('td');owner.textContent=m.owner==='residence'?'Residencial':(m.name||'Usuário')+' · '+m.owner;row.append(owner);
     const topic=document.createElement('td');topic.textContent=m.topic;row.append(topic);
-    const val=document.createElement('td');const input=document.createElement('input');input.value=m.value;input.maxLength=240;input.setAttribute('aria-label','Preferência: '+m.topic);val.append(input);row.append(val);
+    const val=document.createElement('td');const input=document.createElement('input');input.value=m.value;input.maxLength=240;input.setAttribute('aria-label','Memória: '+m.topic);val.append(input);row.append(val);
     const state=document.createElement('td');state.textContent=({confirmed:'Confirmado',learned:'Aprendido',observed:'Observado'})[m.status]+' · '+m.observations;row.append(state);
     const actions=document.createElement('td');
     for(const [label,remove] of [['Salvar',false],['Excluir',true]]){
       const btn=document.createElement('button');btn.type='button';btn.className='secondary';btn.textContent=label;
-      btn.addEventListener('click',async()=>{if(remove&&!confirm('Excluir esta preferência do aprendizado?'))return;const cid=$('memoryClient').value;const g=memoryGeneration;btn.disabled=true;try{await request('/admin/clients/'+encodeURIComponent(cid)+'/memories/'+encodeURIComponent(m.id),{value:remove?'':input.value,delete:remove});if(view==='memory'&&g===memoryGeneration)await loadMemory();}catch(e){if(g===memoryGeneration)$('memoryStatus').textContent=e.message;}finally{btn.disabled=false;}});
+      btn.addEventListener('click',async()=>{if(remove&&!confirm('Excluir esta memória do aprendizado?'))return;const cid=$('memoryClient').value;const g=memoryGeneration;btn.disabled=true;try{await request('/admin/clients/'+encodeURIComponent(cid)+'/memories/'+encodeURIComponent(m.id),{value:remove?'':input.value,delete:remove});if(view==='memory'&&g===memoryGeneration)await loadMemory();}catch(e){if(g===memoryGeneration)$('memoryStatus').textContent=e.message;}finally{btn.disabled=false;}});
       actions.append(btn,document.createTextNode(' '));
     }row.append(actions);$('memoryRows').append(row);
   }
-  $('memoryEmpty').textContent=filtered.length?'':memories.length?'Nenhuma preferência corresponde à busca.':'Nenhum aprendizado registrado.';
+  $('memoryEmpty').textContent=filtered.length?'':memories.length?'Nenhuma memória corresponde à busca.':'Nenhum aprendizado registrado.';
 }
 async function loadMemory(){const g=++memoryGeneration;memories=[];renderMemory();$('memoryStatus').textContent='';const cid=$('memoryClient').value;if(!cid)return;try{const d=await request('/admin/clients/'+encodeURIComponent(cid)+'/memories');if(g===memoryGeneration&&view==='memory'&&mode==='dashboard'){memories=d.memories;renderMemory();}}catch(e){if(g===memoryGeneration)$('memoryStatus').textContent=e.message;}}
 $('navMemory').addEventListener('click',async()=>{showView('memory');clearMemory();const g=memoryGeneration;try{await loadClients();if(g!==memoryGeneration||view!=='memory')return;$('memoryClient').append(new Option('Selecione uma instalação',''));for(const c of records)$('memoryClient').append(new Option(c.name,c.id));if(records.length===1)$('memoryClient').value=records[0].id;await loadMemory();}catch(e){if(g===memoryGeneration)$('memoryStatus').textContent=e.message;}});
@@ -118,7 +118,7 @@ function renderKnowledge(){
   const rows=articles.filter(r=>[r.title,r.category,r.source].join(' ').toLocaleLowerCase('pt-BR').includes(q));
   $('knowledgeRows').replaceChildren();
   for(const a of rows){
-    const tr=document.createElement('tr');for(const v of [a.title,a.category,a.source,a.enabled?'Aprovada':'Rascunho']){const td=document.createElement('td');td.textContent=v;if(tr.children.length===3){td.className='mon-state';td.dataset.state=row.status;}tr.append(td);}
+    const tr=document.createElement('tr');for(const v of [a.title,a.category,a.source,a.enabled?'Aprovada':'Rascunho']){const td=document.createElement('td');td.textContent=v;if(tr.children.length===3){td.className='mon-state';td.dataset.state=a.enabled?'accepted':'ignored';}tr.append(td);}
     const td=document.createElement('td');
     const edit=document.createElement('button');edit.className='secondary';edit.type='button';edit.textContent='Editar';edit.addEventListener('click',async()=>{const g=++knowledgeGeneration;try{const r=await request('/admin/knowledge/'+encodeURIComponent(a.id));if(g!==knowledgeGeneration||view!=='knowledge'||mode!=='dashboard')return;resetKnowledgeImport();editingArticle=r.id;$('knowledgeHeading').textContent='Editar referência';for(const [id,key] of [['knowledgeTitle','title'],['knowledgeCategory','category'],['knowledgeSource','source'],['knowledgeContent','content']])$(id).value=r[key];$('knowledgeEnabled').checked=r.enabled;$('knowledgeEditor').hidden=false;$('knowledgeTitle').focus();}catch(e){if(g===knowledgeGeneration)$('knowledgeStatus').textContent=e.message;}});
     const del=document.createElement('button');del.className='secondary';del.type='button';del.textContent='Excluir';del.addEventListener('click',async()=>{if(!confirm('Excluir esta referência compartilhada?'))return;const g=++knowledgeGeneration;del.disabled=true;try{await request('/admin/knowledge/'+encodeURIComponent(a.id)+'/delete',{});if(g===knowledgeGeneration&&view==='knowledge'){if(editingArticle===a.id)resetKnowledgeForm();await loadKnowledge();}}catch(e){if(g===knowledgeGeneration)$('knowledgeStatus').textContent=e.message;}finally{del.disabled=false;}});

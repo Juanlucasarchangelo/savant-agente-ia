@@ -312,7 +312,7 @@ def process(cid,rid,revision,evt):
                 if not direct and (cfg.interaction_mode!='continuous' or not history):
                     status='ignored';answer='Nome de ativação não reconhecido e nenhuma sessão contínua autorizada.';return
                 owner='wa:'+evt['sender']
-                preferences=memory.read_context(db,cid,owner)
+                preferences=memory.read_context(db,cid,owner,message)
                 references=knowledge.retrieve(db,message)
                 style=personality.configuration(db,cid)
                 db.commit()
@@ -331,6 +331,8 @@ def process(cid,rid,revision,evt):
                     if member['scope']=='restricted' and str(plan.get('kind','')).startswith('scene'):
                         raise engine.AgentError('Seu acesso não permite executar ou gerenciar cenas.')
                     req,labels=engine.compile_plan(permitted,plan,message,str(UUID(hex=rid[:32])))
+                    if plan.get('kind')=='end_session':
+                        status='silenced';answer='';return
                     if req:
                         db.rollback()
                         live_client=db.get(Client,cid,populate_existing=True)
@@ -358,7 +360,8 @@ def process(cid,rid,revision,evt):
                 if not latest or not latest.enabled or latest.revision!=revision:return
                 if access.policy(db,cid,fresh=True)['revision']!=permissions['revision']:return
                 db.commit()
-                memory.save(db,cid,owner,display_name,plan,message,status,rid,local_now.date().isoformat())
+                completed=memory.save(db,cid,owner,display_name,plan,message,status,rid,local_now.date().isoformat(),history=history)
+                if status=='reply':answer=memory.confirm_result(answer,plan,completed)
                 a=perf_counter()
                 try:evolution(http,cfg,key,'/message/sendText',{'number':evt['group'],'text':'[IMBR] '+cfg.assistant+': '+answer});delivery='sent'
                 except (httpx.HTTPError,ValueError) as exc:

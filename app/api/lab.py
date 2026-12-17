@@ -99,7 +99,8 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
     try: local_now=datetime.now(ZoneInfo(tz))
     except (ValueError,KeyError): raise HTTPException(422,'Fuso horário da instalação inválido.') from None
     cutoff=datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(minutes=15)
-    recent=db.scalars(select(LabRun).where(LabRun.client_id==cid,LabRun.admin_id==admin_id,LabRun.created_at>=cutoff,LabRun.message.is_not(None),LabRun.status.in_(['accepted','scene_saved','reply','partial','unknown'])).order_by(LabRun.created_at.desc(),LabRun.id.desc()).limit(4)).all()
+    recent=db.scalars(select(LabRun).where(LabRun.client_id==cid,LabRun.admin_id==admin_id,LabRun.created_at>=cutoff,LabRun.message.is_not(None),LabRun.status.in_(['accepted','scene_saved','reply','partial','unknown','silenced'])).order_by(LabRun.created_at.desc(),LabRun.id.desc()).limit(4)).all()
+    recent=recent[:next((i for i,r in enumerate(recent) if r.status=='silenced'),len(recent))]
     history=[{'pedido':r.message[:1200],'resposta':str((r.result or {}).get('reply',''))[:800],'status':r.status,'acoes':(r.result or {}).get('actions',[])[:20]} for r in reversed(recent)]
     db.add(LabRun(id=rid,client_id=cid,admin_id=admin_id,status='processing',message=message,created_at=datetime.now(timezone.utc).replace(tzinfo=None)))
     try: db.commit()
@@ -107,7 +108,7 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
         db.rollback(); raise HTTPException(409,'Execução já registrada. Não reenvie o comando.') from None
     metrics={}; labels=[]; status='blocked'; answer='Não foi possível concluir. Nenhum comando enviado.'; ai_ms=None; savant_ms=None
     owner=f'admin:{admin_id}'
-    preferences=memory.read_context(db,cid,owner)
+    preferences=memory.read_context(db,cid,owner,message)
     references=knowledge.retrieve(db,message)
     style=personality.configuration(db,cid)
     wa_config=db.get(WhatsAppConfig,cid)
@@ -122,7 +123,9 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
         try: plan,metrics=engine.model_plan(key,model,effort,cat,message)
         finally: ai_ms=round((perf_counter()-begin)*1000)
         requests,labels=engine.compile_plan(cat,plan,message,rid)
-        if not requests:
+        if plan.get('kind')=='end_session':
+            status='silenced';answer='Conversa encerrada.'
+        elif not requests:
             status='reply';answer=plan['reply'] or 'Como posso ajudar?'
         else:
             # Check that the connection/catalog did not change while the model was working.
@@ -155,8 +158,9 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
     finally:
         engine.request_context.reset(context_token)
     answer=personality.format_confirmation(answer,status,style,plan=plan)
+    completed=memory.save(db,cid,owner,admin.name,plan,message,status,rid,local_now.date().isoformat(),allow_shared=True,history=history)
+    if status=='reply':answer=memory.confirm_result(answer,plan,completed)
     data={'request_id':rid,'status':status,'reply':answer,'actions':labels,'model':model,'physical_confirmation':False,
           'metrics':{**metrics,'ai_ms':ai_ms,'savant_ms':savant_ms,'total_ms':round((perf_counter()-started)*1000)}}
     row=db.get(LabRun,rid);row.status=status;row.result=data;db.commit()
-    memory.save(db,cid,owner,admin.name,plan,message,status,rid,local_now.date().isoformat(),allow_shared=True)
     return result(data)
