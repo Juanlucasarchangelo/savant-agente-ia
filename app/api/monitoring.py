@@ -243,3 +243,28 @@ def monthly_costs(request:Request, db:Session=Depends(get_db),
     return JSONResponse(dict(year=year,current_year=today.year,current_month=today.month,
         start=lo.date().isoformat(),end=end.isoformat(),months=months,rows=rows,
         monthly=monthly,total=total,currency='USD',timezone='UTC'),headers={'Cache-Control':'no-store'})
+
+
+@router.get('/monitoring/watchdog')
+def watchdog_status(request: Request, db: Session = Depends(get_db)):
+    require_admin(request, db)
+    from app.monitoring.watchdog import snapshot
+    try:
+        data = snapshot(db)
+    except Exception:
+        raise HTTPException(503, 'Histórico de diagnóstico indisponível.') from None
+    return JSONResponse(data, headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/monitoring/recheck')
+def monitoring_recheck(request: Request, db: Session = Depends(get_db)):
+    require_admin(request, db)
+    from app.monitoring.watchdog import cycle, snapshot
+    # Same configured, read-only checks as the periodic monitor.
+    try:
+        ran = cycle()
+        data = snapshot(db)
+    except Exception:
+        raise HTTPException(503, 'Não foi possível concluir a verificação.') from None
+    data['rechecked'] = ran
+    return JSONResponse(data, headers={'Cache-Control': 'no-store'})

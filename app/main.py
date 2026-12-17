@@ -1,4 +1,7 @@
 from pathlib import Path
+import asyncio
+from contextlib import asynccontextmanager, suppress
+from app.monitoring import watchdog
 
 from fastapi.staticfiles import StaticFiles
 from fastapi import FastAPI
@@ -15,7 +18,19 @@ from app.api.users import router as users_router
 from app.core.config import settings
 
 
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(watchdog.run())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title=settings.app_name,
     version=settings.app_version,
     debug=False,
