@@ -27,7 +27,7 @@ METRIC_KEYS = ('total_ms','ai_ms','savant_ms','audio_ms','audio_download_ms',
                'transcription_ms','send_ms','ingress_ms','response_ms','audio_seconds','queue_ms',
                'input_tokens','cached_tokens','output_tokens','reasoning_tokens','total_tokens',
                'cache_write_tokens','cache_write_30m_tokens','cache_write_12h_tokens','cache_write_tracking',
-               'catalog_original_bytes','catalog_bytes')
+               'catalog_original_bytes','catalog_bytes','catalog_refresh_ms','response_ai_ms','response_model_failed')
 
 
 def number(v):
@@ -85,14 +85,14 @@ def pack(run, client_name, channel, user_name):
         user=(r.get('sender_name') or run.sender) if wa else (user_name or 'Administrador'),
         group=run.group_jid if wa else None,
         created_at=run.created_at.replace(tzinfo=timezone.utc).isoformat(), status=run.status,
-        message=run.message, reply=r.get('reply',''), actions=r.get('actions',[]),
+        message=run.message, reply=r.get('reply',''), actions=r.get('actions',[]), feedback=r.get('feedback',[]),
         delivery=r.get('delivery') if wa else None, model=model, metrics=m,
         openai_usd=estimate(model,m), groq_usd=groq)
 
 
 def summarize(rows):
     out={'count':len(rows),'whatsapp':sum(r['channel']=='whatsapp' for r in rows),
-         'errors':sum(r['status'] in ('blocked','partial','unknown','rejected') or r['delivery']=='unknown' for r in rows)}
+         'errors':sum(r['status'] in ('blocked','partial','unknown','rejected') or r['delivery']=='unknown' or any(x.get('status') in ('reported_mismatch','delivery_unconfirmed') for x in r.get('feedback',[]) if isinstance(x,dict)) for r in rows)}
     for k in ('openai_usd','groq_usd'):
         vals=[r[k] for r in rows if r[k] is not None]
         out[k]=sum(vals) if vals else None

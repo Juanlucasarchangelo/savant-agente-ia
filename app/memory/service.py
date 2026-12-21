@@ -24,7 +24,7 @@ def read_context(db, cid, owner, message=""):
     try:
         base = select(Memory).where(Memory.client_id == cid, Memory.owner.in_([owner, 'residence']), Memory.status.in_(['confirmed', 'learned']))
         is_treatment = or_(Memory.topic == 'tratamento', Memory.topic.like('tratamento.%'))
-        treatment = db.scalars(base.where(Memory.owner == owner, is_treatment).order_by(Memory.updated_at.desc()).limit(4)).all()
+        treatment = db.scalars(base.where(Memory.owner == owner, is_treatment).order_by(Memory.updated_at.desc()).limit(16)).all()
         others = db.scalars(base.where(not_(is_treatment)).order_by(Memory.updated_at.desc()).limit(500)).all()
         terms=set(re.findall(r'[a-z0-9]{3,}',fold(message)))
         def score(row):
@@ -44,6 +44,12 @@ def clean(value, limit):
     return value if 0 < len(value) <= limit and not SENSITIVE.search(fold(value)) and not re.search(r'https?://|sk-[\w-]+', value, re.I) else ''
 
 
+def presentation_evidence(value):
+    # Normalize typographic punctuation/whitespace for evidence from the
+    # same user's message, without accepting a paraphrase or other speaker.
+    return ' '.join(re.findall(r'[a-z0-9]+',fold(value)))
+
+
 def save(db, cid, owner, name, plan, message, status, source, day, *, allow_shared=False, history=()):
     if status not in ('reply', 'accepted', 'scene_saved'): return []
     candidates = plan.get('learning', []) if isinstance(plan, dict) else []
@@ -59,8 +65,13 @@ def save(db, cid, owner, name, plan, message, status, source, day, *, allow_shar
             mode = c.get('mode'); scope = c.get('scope')
             if not isinstance(topic, str) or not TOPIC.fullmatch(topic) or len(topic)>100 or (not value and mode!='forget') or not evidence: continue
             if scope not in ('individual', 'residential') or mode not in ('explicit', 'observation','forget'): continue
-            current = fold(evidence) in text
-            contextual = mode=='explicit' and any(fold(evidence) in h and not TEMPORARY.search(h) and not SENSITIVE.search(h) for h in previous)
+            treatment=topic=='tratamento' or topic.startswith('tratamento.')
+            e=presentation_evidence(evidence) if treatment else fold(evidence)
+            if not e:continue
+            def grounded(h):
+                return (' '+e+' ') in (' '+presentation_evidence(h)+' ') if treatment else e in h
+            current = grounded(text)
+            contextual = mode=='explicit' and any(grounded(h) and not TEMPORARY.search(h) and not SENSITIVE.search(h) for h in previous)
             if not current and not contextual: continue
             if mode!='forget' and TEMPORARY.search(text): continue
             target = owner
@@ -68,7 +79,7 @@ def save(db, cid, owner, name, plan, message, status, source, day, *, allow_shar
                 if not allow_shared or mode != 'explicit' or not re.search(r'\b(?:casa|residencia|showroom|loja|todos nos|nossa preferencia)\b', text): continue
                 target = 'residence'
             if (topic == 'tratamento' or topic.startswith('tratamento.')) and scope != 'individual': continue
-            if mode == 'explicit' and topic.split('.')[0] not in AUTOMATION and status!='reply': continue
+            if mode == 'explicit' and topic.split('.')[0] not in AUTOMATION and status!='reply' and not (treatment and status=='accepted' and current): continue
             if mode == 'forget':
                 if scope!='individual' or status!='reply' or not current: continue
                 mid=hashlib.sha256(f'{cid}|{owner}|{topic}'.encode()).hexdigest()
@@ -112,6 +123,8 @@ def confirm_result(answer, plan, completed):
     if not proposed: return answer
     if len(completed)<len(proposed):
         if not completed:
+            if all(str(c.get('topic','')).startswith('tratamento.') and c.get('mode')=='explicit' for c in proposed):
+                return (answer+' Não consegui salvar a preferência permanentemente.' if plan.get('kind')=='state' else 'Entendi como você prefere as respostas. Vou seguir esse estilo nesta conversa, mas não consegui salvá-lo como preferência permanente.')
             return 'Não consegui registrar ou remover a informação solicitada. Nenhuma alteração de memória foi confirmada.'
         return f'Consegui concluir {len(completed)} de {len(proposed)} alterações de memória solicitadas. As demais não foram confirmadas.'
     return answer

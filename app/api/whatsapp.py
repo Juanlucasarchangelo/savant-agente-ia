@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from app.api.admin import local_only, require_admin, find_client
-from app.agent import engine, personality
+from app.agent import engine, personality, response as natural_response
 from app.memory import service as memory
 from app.knowledge import service as knowledge
 from app.agent.models import AISettings
@@ -262,7 +262,7 @@ def audio_text(http,cfg,key,groq,evt,metrics=None):
 
 
 def process(cid,rid,revision,evt):
-    start=perf_counter(); status='blocked'; answer=''; metrics={}; labels=[]; message=evt['text']; delivery='not_sent'; dispatch_started=False; model=None
+    start=perf_counter(); status='blocked'; answer=''; metrics={}; labels=[]; feedback_details=[]; message=evt['text']; delivery='not_sent'; dispatch_started=False; model=None
     received=evt.get('_received_monotonic')
     if received is not None:metrics['queue_ms']=round(max(0,start-received)*1000)
     stamp=evt.get('event_timestamp')
@@ -322,7 +322,14 @@ def process(cid,rid,revision,evt):
                 db.commit()
                 local_now=datetime.now(ZoneInfo(tz))
                 plan={}
-                ctx=engine.request_context.set({'_cache_partition':cid,'timezone':tz,'agora':datetime.now(ZoneInfo(tz)).isoformat(timespec='seconds'),'historico_recente':history,'nome_usuario':display_name,'nome_assistente':cfg.assistant,'preferencias':preferences,'conhecimento_tecnico':references,'personalidade':personality.presentation(style),'acesso': 'restrito ao catálogo apresentado; cenas indisponíveis' if member['scope']=='restricted' else 'integral'})
+                stored_version=cat.get('version')
+                catalog_error=None
+                if engine.feedback.enabled(cat):
+                    a=perf_counter()
+                    try:cat=crypto.fetch_catalog(url,token);permitted=access.permitted_catalog(cat,member)
+                    except crypto.CatalogError as exc:catalog_error=str(exc)
+                    metrics['catalog_refresh_ms']=round((perf_counter()-a)*1000)
+                ctx=engine.request_context.set({'_cache_partition':cid,'catalogo_online':catalog_error is None,'timezone':tz,'agora':datetime.now(ZoneInfo(tz)).isoformat(timespec='seconds'),'historico_recente':history,'nome_usuario':display_name,'nome_assistente':cfg.assistant,'preferencias':preferences,'conhecimento_tecnico':references,'personalidade':personality.presentation(style),'acesso': 'restrito ao catálogo apresentado; cenas indisponíveis' if member['scope']=='restricted' else 'integral'})
                 try:
                     a=perf_counter()
                     try:plan,usage=engine.model_plan(aikey,model,effort,permitted,message);metrics.update(usage)
@@ -334,15 +341,16 @@ def process(cid,rid,revision,evt):
                     if plan.get('kind')=='end_session':
                         status='silenced';answer='';return
                     if req:
+                        if catalog_error:raise engine.AgentError(catalog_error+' Nenhum comando enviado.')
                         db.rollback()
                         live_client=db.get(Client,cid,populate_existing=True)
                         if not live_client or live_client.administratively_disabled:raise engine.AgentError('Instalação desativada pelo administrador. Nenhum comando enviado.')
                         fresh=db.get(WhatsAppConfig,cid,populate_existing=True); live=db.get(SavantIntegration,cid,populate_existing=True)
-                        if not fresh or not fresh.enabled or fresh.revision!=revision or not live or live.revision!=srev or not live.catalog or live.catalog.get('version')!=cat.get('version'):raise engine.AgentError('A configuração mudou. Nenhum comando enviado.')
+                        if not fresh or not fresh.enabled or fresh.revision!=revision or not live or live.revision!=srev or not live.catalog or live.catalog.get('version')!=stored_version:raise engine.AgentError('A configuração mudou. Nenhum comando enviado.')
                         if access.policy(db,cid,fresh=True)['revision']!=permissions['revision']:
                             raise engine.AgentError('As permissões mudaram. Nenhum comando enviado.')
                         db.commit();dispatch_started=True;a=perf_counter()
-                        try:status,answer=engine.dispatch(url,token,req)
+                        try:status,answer,feedback_details=engine.dispatch_with_feedback(url,token,req,permitted,message)
                         finally:metrics['savant_ms']=round((perf_counter()-a)*1000)
                         if status=='scene_saved':
                             try:
@@ -350,8 +358,13 @@ def process(cid,rid,revision,evt):
                             except Exception:db.rollback();answer+=' Sincronize o catálogo para atualizar a lista de cenas.'
                     else:status='reply';answer=plan['reply'] or 'Como posso ajudar?'
                 except (engine.AgentError,crypto.CatalogError) as exc:answer=str(exc);status='unknown' if dispatch_started else 'blocked'
-                finally:engine.request_context.reset(ctx)
-                answer=personality.format_confirmation(answer,status,style,plan=plan)
+                finally:
+                    try:
+                        if feedback_details or status=='scene_saved' or plan.get('kind')=='scene_info' and status=='reply':
+                            answer=natural_response.compose(aikey,model,effort,message,plan,status,feedback_details,answer,engine.request_context.get(),metrics)
+                            metrics['ai_ms']=(metrics.get('ai_ms') or 0)+metrics.get('response_ai_ms',0)
+                    finally:engine.request_context.reset(ctx)
+                if 'response_ai_ms' not in metrics:answer=personality.format_confirmation(answer,status,style,plan=plan)
                 # No automatic retries for a send or physical command.
                 db.rollback()
                 live_client=db.get(Client,cid,populate_existing=True)
@@ -376,4 +389,4 @@ def process(cid,rid,revision,evt):
         finally:
             row=db.get(WhatsAppRun,rid)
             if row:
-                row.status=status;row.message=message if status!='ignored' or (evt['audio'] and metrics.get('transcription_ok')) else None;row.result={'reply':answer,'actions':labels,'delivery':delivery,'model':model,'kind':'audio' if evt['audio'] else 'text','sender_name':locals().get('display_name',evt['name']),'metrics':{**metrics,'total_ms':round((perf_counter()-start)*1000)}};db.commit()
+                row.status=status;row.message=message if status!='ignored' or (evt['audio'] and metrics.get('transcription_ok')) else None;row.result={'reply':answer,'actions':labels,'feedback':feedback_details,'physical_confirmation':False,'delivery':delivery,'model':model,'kind':'audio' if evt['audio'] else 'text','sender_name':locals().get('display_name',evt['name']),'metrics':{**metrics,'total_ms':round((perf_counter()-start)*1000)}};db.commit()

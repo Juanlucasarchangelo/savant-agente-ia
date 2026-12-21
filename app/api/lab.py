@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.api.admin import current_admin, require_admin, local_only, find_client, get_integration
 from app.agent.models import AISettings, LabRun
 from app.agent.whatsapp_models import WhatsAppConfig
-from app.agent import engine, personality
+from app.agent import engine, personality, response as natural_response
 from app.memory import service as memory
 from app.knowledge import service as knowledge
 from app.database.connection import get_db
@@ -106,7 +106,7 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
     try: db.commit()
     except IntegrityError:
         db.rollback(); raise HTTPException(409,'Execução já registrada. Não reenvie o comando.') from None
-    metrics={}; labels=[]; status='blocked'; answer='Não foi possível concluir. Nenhum comando enviado.'; ai_ms=None; savant_ms=None
+    metrics={}; labels=[]; feedback_details=[]; status='blocked'; answer='Não foi possível concluir. Nenhum comando enviado.'; ai_ms=None; savant_ms=None
     owner=f'admin:{admin_id}'
     preferences=memory.read_context(db,cid,owner,message)
     references=knowledge.retrieve(db,message)
@@ -115,12 +115,19 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
     assistant_name=wa_config.assistant if wa_config else "Savant"
     db.commit()
     plan={}
-    context_token=engine.request_context.set({'_cache_partition':cid,'timezone':tz,'agora':local_now.isoformat(timespec='seconds'),'historico_recente':history,'preferencias':preferences,'conhecimento_tecnico':references,'nome_usuario':admin.name,'nome_assistente':assistant_name,'personalidade':personality.presentation(style)})
+    stored_version=cat.get('version')
+    catalog_error=None
+    if engine.feedback.enabled(cat):
+        begin=perf_counter()
+        try: cat=crypto.fetch_catalog(url,token)
+        except crypto.CatalogError as exc: catalog_error=str(exc)
+        metrics['catalog_refresh_ms']=round((perf_counter()-begin)*1000)
+    context_token=engine.request_context.set({'_cache_partition':cid,'catalogo_online':catalog_error is None,'timezone':tz,'agora':local_now.isoformat(timespec='seconds'),'historico_recente':history,'preferencias':preferences,'conhecimento_tecnico':references,'nome_usuario':admin.name,'nome_assistente':assistant_name,'personalidade':personality.presentation(style)})
     try:
         if find_client(db,cid).administratively_disabled: raise engine.AgentError('Instalação desativada pelo administrador. Nenhum comando enviado.')
         db.rollback()
         begin=perf_counter()
-        try: plan,metrics=engine.model_plan(key,model,effort,cat,message)
+        try: plan,usage=engine.model_plan(key,model,effort,cat,message);metrics.update(usage)
         finally: ai_ms=round((perf_counter()-begin)*1000)
         requests,labels=engine.compile_plan(cat,plan,message,rid)
         if plan.get('kind')=='end_session':
@@ -128,17 +135,18 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
         elif not requests:
             status='reply';answer=plan['reply'] or 'Como posso ajudar?'
         else:
+            if catalog_error:raise engine.AgentError(catalog_error+' Nenhum comando enviado.')
             # Check that the connection/catalog did not change while the model was working.
             db.rollback()
             live_client=find_client(db,cid)
             if live_client.administratively_disabled: raise engine.AgentError('Instalação desativada pelo administrador. Nenhum comando enviado.')
             fresh=db.get(SavantIntegration,cid,populate_existing=True)
-            if not fresh or fresh.revision!=revision or not fresh.catalog or fresh.catalog.get('version')!=cat.get('version'):
+            if not fresh or fresh.revision!=revision or not fresh.catalog or fresh.catalog.get('version')!=stored_version:
                 raise engine.AgentError('O catálogo ou a conexão mudou. Nenhum comando enviado; tente novamente.')
             if current_admin(request,db) is None: raise engine.AgentError('Sessão encerrada. Nenhum comando enviado.')
             db.rollback()
             begin=perf_counter()
-            try: status,answer=engine.dispatch(url,token,requests)
+            try: status,answer,feedback_details=engine.dispatch_with_feedback(url,token,requests,cat,message)
             finally: savant_ms=round((perf_counter()-begin)*1000)
             if status=='scene_saved':
                 # Scene changes modify the catalogue. Refresh only after successful mutation.
@@ -156,11 +164,15 @@ def run_lab(payload: LabInput, request: Request, db: Session=Depends(get_db)):
         status='unknown' if savant_ms is not None else 'blocked'
         answer='Não foi possível confirmar a execução. Confira os equipamentos antes de repetir.' if status=='unknown' else 'Falha ao preparar o pedido. Nenhum comando enviado.'
     finally:
-        engine.request_context.reset(context_token)
-    answer=personality.format_confirmation(answer,status,style,plan=plan)
+        try:
+            if feedback_details or status=='scene_saved' or plan.get('kind')=='scene_info' and status=='reply':
+                answer=natural_response.compose(key,model,effort,message,plan,status,feedback_details,answer,engine.request_context.get(),metrics)
+                ai_ms=(ai_ms or 0)+metrics.get('response_ai_ms',0)
+        finally:engine.request_context.reset(context_token)
+    if 'response_ai_ms' not in metrics:answer=personality.format_confirmation(answer,status,style,plan=plan)
     completed=memory.save(db,cid,owner,admin.name,plan,message,status,rid,local_now.date().isoformat(),allow_shared=True,history=history)
     if status=='reply':answer=memory.confirm_result(answer,plan,completed)
-    data={'request_id':rid,'status':status,'reply':answer,'actions':labels,'model':model,'physical_confirmation':False,
+    data={'request_id':rid,'status':status,'reply':answer,'actions':labels,'model':model,'physical_confirmation':False,'feedback':feedback_details,
           'metrics':{**metrics,'ai_ms':ai_ms,'savant_ms':savant_ms,'total_ms':round((perf_counter()-started)*1000)}}
     row=db.get(LabRun,rid);row.status=status;row.result=data;db.commit()
     return result(data)
