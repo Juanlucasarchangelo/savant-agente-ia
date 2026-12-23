@@ -1,4 +1,4 @@
-"""Authenticated Evolution webhook; group allowlist, dedup, isolated conversation."""
+"""Authenticated Evolution webhook; group allowlist, dedup, shared group sessions."""
 import base64
 import hashlib
 import hmac
@@ -7,6 +7,8 @@ import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
+from threading import Lock
+from weakref import WeakValueDictionary
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 from typing import Literal
@@ -36,6 +38,63 @@ router=APIRouter(include_in_schema=False)
 MAX_BODY=16*1024*1024
 MAX_AUDIO=10*1024*1024
 RECENT=('reply','accepted','scene_saved','partial','unknown','rejected')
+SESSION_TTL=timedelta(minutes=15)
+GROUP_CONTEXT_LIMIT=12
+# A single Uvicorn agent process serializes turns for the same installation
+# and group. Separate groups/clients can proceed concurrently. Weak values
+# prevent a growing registry of idle groups.
+_turn_locks=WeakValueDictionary()
+_turn_locks_guard=Lock()
+
+def group_turn_lock(cid,group):
+    with _turn_locks_guard:
+        lock=_turn_locks.get((cid,group))
+        if lock is None:
+            lock=Lock()
+            _turn_locks[(cid,group)]=lock
+        return lock
+
+def conversation_context(db,cid,group,sender,cfg,permissions):
+    cutoff=now()-SESSION_TTL
+    base=select(WhatsAppRun).where(
+        WhatsAppRun.client_id==cid,WhatsAppRun.group_jid==group,
+        WhatsAppRun.created_at>=cutoff,WhatsAppRun.message.is_not(None))
+    group_mode=cfg.interaction_mode=='continuous'
+    if not group_mode:base=base.where(WhatsAppRun.sender==sender)
+    def authorized(row):
+        # A newly configured connection or deployment requires a fresh wake;
+        # old sessions cannot cross a configuration change.
+        result=row.result or {}
+        return (access.member_for(permissions,row.sender) is not None and
+                result.get('conversation_revision')==cfg.revision and
+                result.get('conversation_access_revision')==permissions['revision'] and
+                isinstance(result.get('conversation_session'),str))
+    def rows_for(statuses,limit):
+        return [r for r in db.scalars(base.where(WhatsAppRun.status.in_(statuses)).order_by(WhatsAppRun.created_at.desc(),WhatsAppRun.id.desc()).limit(limit)).all() if authorized(r)]
+    activity=rows_for((*RECENT,'silenced'),200)
+    # Only actual interactions renew the 15-minute inactivity window.
+    # Observations of other people talking do not keep the assistant awake.
+    active=bool(activity and activity[0].status!='silenced')
+    if not active:return None,[],[]
+    session_id=activity[0].result['conversation_session']
+    closed=next((r.created_at for r in activity if r.status=='silenced'),None)
+    recent=[r for r in rows_for((*RECENT,'observed') if group_mode else RECENT,200) if r.result.get('conversation_session')==session_id]
+    if closed is not None:recent=[r for r in recent if r.created_at>closed]
+    recent=recent[:GROUP_CONTEXT_LIMIT if group_mode else 4]
+    history=[]; personal=[]
+    for r in reversed(recent):
+        result=r.result or {}
+        participant=access.member_for(permissions,r.sender)
+        item={'pedido':r.message[:1200],
+              'resposta':str(result.get('reply',''))[:800] if result.get('delivery')=='sent' else '',
+              'status':r.status,
+              'participante':participant.get('name') or result.get('sender_name') or 'Participante',
+              'mesmo_usuario':r.sender==sender}
+        history.append(item)
+        # Evidence for personal learning is never taken from another person's
+        # utterances, even if the shared context contains them.
+        if r.sender==sender:personal.append(item)
+    return session_id,history,personal
 
 def now(): return datetime.now(timezone.utc).replace(tzinfo=None)
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
@@ -262,7 +321,14 @@ def audio_text(http,cfg,key,groq,evt,metrics=None):
 
 
 def process(cid,rid,revision,evt):
-    start=perf_counter(); status='blocked'; answer=''; metrics={}; labels=[]; feedback_details=[]; message=evt['text']; delivery='not_sent'; dispatch_started=False; model=None
+    # Prevent simultaneous participants from planning against stale group
+    # context, or racing an explicit request to end the group session.
+    with group_turn_lock(cid,evt['group']):
+        return _process_turn(cid,rid,revision,evt)
+
+
+def _process_turn(cid,rid,revision,evt):
+    start=perf_counter(); status='blocked'; answer=''; metrics={}; labels=[]; feedback_details=[]; message=evt['text']; delivery='not_sent'; dispatch_started=False; model=None; conversation_session=None; access_revision=None
     received=evt.get('_received_monotonic')
     if received is not None:metrics['queue_ms']=round(max(0,start-received)*1000)
     stamp=evt.get('event_timestamp')
@@ -283,6 +349,7 @@ def process(cid,rid,revision,evt):
             if not ai:
                 answer='OpenAI: configure a inteligência artificial.';return
             permissions=access.policy(db,cid)
+            access_revision=permissions['revision']
             member=access.member_for(permissions,evt['sender'])
             if member is None:
                 answer='Usuário sem acesso à instalação.';status='blocked';return
@@ -290,9 +357,8 @@ def process(cid,rid,revision,evt):
             key=crypto.decrypt_token(cfg.encrypted_key); groq=crypto.decrypt_token(cfg.encrypted_groq) if cfg.encrypted_groq else ''; token=crypto.decrypt_token(s.encrypted_token); aikey=crypto.decrypt_token(ai.encrypted_key)
             cat,url,srev=s.catalog,s.base_url,s.revision; model,effort,tz=ai.model,ai.effort,client.timezone
             permitted=access.permitted_catalog(cat,member)
-            recent=db.scalars(select(WhatsAppRun).where(WhatsAppRun.client_id==cid,WhatsAppRun.group_jid==evt['group'],WhatsAppRun.sender==evt['sender'],WhatsAppRun.created_at>=now()-timedelta(minutes=15),WhatsAppRun.status.in_((*RECENT,'silenced')),WhatsAppRun.message.is_not(None)).order_by(WhatsAppRun.created_at.desc()).limit(4)).all()
-            recent=recent[:next((i for i,r in enumerate(recent) if r.status=='silenced'),len(recent))]
-            history=[{'pedido':r.message[:1200],'resposta':str((r.result or {}).get('reply',''))[:800],'status':r.status} for r in reversed(recent)]
+            conversation_session,history,personal_history=conversation_context(db,cid,evt['group'],evt['sender'],cfg,permissions)
+            session_active=conversation_session is not None
             # Release DB connection before external I/O. Snapshot loaded values remain in memory.
             db.commit()
             with httpx.Client(timeout=httpx.Timeout(30,connect=5),follow_redirects=False,trust_env=False) as http:
@@ -307,10 +373,12 @@ def process(cid,rid,revision,evt):
                     finally:metrics['audio_ms']=round((perf_counter()-a)*1000)
                 direct=addressed(message,cfg.assistant,evt['audio'])
                 if silence(message,cfg.assistant,evt['audio']):
+                    conversation_session=conversation_session or rid
                     status='silenced';answer='Conversa encerrada. Chame meu nome para voltar.'
                     return
-                if not direct and (cfg.interaction_mode!='continuous' or not history):
-                    status='ignored';answer='Nome de ativação não reconhecido e nenhuma sessão contínua autorizada.';return
+                if not direct and (cfg.interaction_mode!='continuous' or not session_active):
+                    status='ignored';answer='Nome de ativação não reconhecido e nenhuma sessão contínua autorizada no grupo.';return
+                conversation_session=conversation_session or rid
                 owner='wa:'+evt['sender']
                 preferences=memory.read_context(db,cid,owner,message)
                 references=knowledge.retrieve(db,message)
@@ -329,7 +397,7 @@ def process(cid,rid,revision,evt):
                     try:cat=crypto.fetch_catalog(url,token);permitted=access.permitted_catalog(cat,member)
                     except crypto.CatalogError as exc:catalog_error=str(exc)
                     metrics['catalog_refresh_ms']=round((perf_counter()-a)*1000)
-                ctx=engine.request_context.set({'_cache_partition':cid,'catalogo_online':catalog_error is None,'timezone':tz,'agora':datetime.now(ZoneInfo(tz)).isoformat(timespec='seconds'),'historico_recente':history,'nome_usuario':display_name,'nome_assistente':cfg.assistant,'preferencias':preferences,'conhecimento_tecnico':references,'personalidade':personality.presentation(style),'acesso': 'restrito ao catálogo apresentado; cenas indisponíveis' if member['scope']=='restricted' else 'integral'})
+                ctx=engine.request_context.set({'_cache_partition':cid,'catalogo_online':catalog_error is None,'timezone':tz,'agora':datetime.now(ZoneInfo(tz)).isoformat(timespec='seconds'),'historico_recente':history,'conversa_grupo':cfg.interaction_mode=='continuous','sessao_grupo_ativa':session_active,'chamado_diretamente':direct,'nome_usuario':display_name,'nome_assistente':cfg.assistant,'preferencias':preferences,'conhecimento_tecnico':references,'personalidade':personality.presentation(style),'acesso': 'restrito ao catálogo apresentado; cenas indisponíveis' if member['scope']=='restricted' else 'integral'})
                 try:
                     a=perf_counter()
                     try:plan,usage=engine.model_plan(aikey,model,effort,permitted,message);metrics.update(usage)
@@ -340,6 +408,8 @@ def process(cid,rid,revision,evt):
                     req,labels=engine.compile_plan(permitted,plan,message,str(UUID(hex=rid[:32])))
                     if plan.get('kind')=='end_session':
                         status='silenced';answer='';return
+                    if plan.get('kind')=='observe':
+                        status='observed';answer='';return
                     if req:
                         if catalog_error:raise engine.AgentError(catalog_error+' Nenhum comando enviado.')
                         db.rollback()
@@ -373,7 +443,7 @@ def process(cid,rid,revision,evt):
                 if not latest or not latest.enabled or latest.revision!=revision:return
                 if access.policy(db,cid,fresh=True)['revision']!=permissions['revision']:return
                 db.commit()
-                completed=memory.save(db,cid,owner,display_name,plan,message,status,rid,local_now.date().isoformat(),history=history)
+                completed=memory.save(db,cid,owner,display_name,plan,message,status,rid,local_now.date().isoformat(),history=personal_history)
                 if status=='reply':answer=memory.confirm_result(answer,plan,completed)
                 a=perf_counter()
                 try:evolution(http,cfg,key,'/message/sendText',{'number':evt['group'],'text':'[IMBR] '+cfg.assistant+': '+answer});delivery='sent'
@@ -389,4 +459,4 @@ def process(cid,rid,revision,evt):
         finally:
             row=db.get(WhatsAppRun,rid)
             if row:
-                row.status=status;row.message=message if status!='ignored' or (evt['audio'] and metrics.get('transcription_ok')) else None;row.result={'reply':answer,'actions':labels,'feedback':feedback_details,'physical_confirmation':False,'delivery':delivery,'model':model,'kind':'audio' if evt['audio'] else 'text','sender_name':locals().get('display_name',evt['name']),'metrics':{**metrics,'total_ms':round((perf_counter()-start)*1000)}};db.commit()
+                row.status=status;row.message=message if status!='ignored' or (evt['audio'] and metrics.get('transcription_ok')) else None;row.result={'reply':answer,'actions':labels,'feedback':feedback_details,'physical_confirmation':False,'delivery':delivery,'model':model,'kind':'audio' if evt['audio'] else 'text','sender_name':locals().get('display_name',evt['name']),'conversation_revision':revision,'conversation_access_revision':access_revision,'conversation_session':conversation_session,'metrics':{**metrics,'total_ms':round((perf_counter()-start)*1000)}};db.commit()
